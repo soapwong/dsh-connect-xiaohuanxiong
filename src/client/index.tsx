@@ -1,0 +1,210 @@
+/**
+ * Browser client entry for `dsh-connect-xiaohuanxiong`:
+ * - Registers bilingual (`zh`, `en`) copy under `settings.xiaohuanxiong`
+ * - Binds `configForms.whileServed(XIAOHUANXIONG_SETTINGS_NAMESPACE_CANDIDATES, ...)`
+ *   when present and falls back cleanly to read-only status rendering
+ * - Registers Settings panel tab (`settings.section`) and navigation glyph (`settings.section.icon`)
+ * - Entire `apply(ctx)` body is wrapped in `try/catch` so UI slot changes never affect host LLM calls
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-locale/client'
+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import { createElement as h } from 'react'
+import {
+  XIAOHUANXIONG_SETTINGS_NAMESPACE_CANDIDATES,
+  XIAOHUANXIONG_SETTINGS_NS,
+  XIAOHUANXIONG_SETTINGS_SECTION_ID,
+  XIAOHUANXIONG_SETTINGS_SECTION_ORDER,
+} from '../status-paths.ts'
+import { PluginIcon } from './icon.ts'
+import { en, zh, type XiaohuanxiongSettingsKey } from './locales.ts'
+import {
+  XiaohuanxiongCard,
+  type SettingsScopeLike,
+  type XiaohuanxiongCardInjected,
+} from './XiaohuanxiongCard.tsx'
+
+export type XiaohuanxiongClientContext = Context & {
+  slots: Context['slots']
+  locale: Context['locale']
+}
+
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface LocaleNamespaceMap {
+    'settings.xiaohuanxiong': XiaohuanxiongSettingsKey
+  }
+}
+
+export const name = 'dsh-connect-xiaohuanxiong-client'
+export const inject = ['slots', 'locale']
+
+export function apply(ctx: XiaohuanxiongClientContext): void {
+  try {
+    const namespace = 'settings.xiaohuanxiong'
+    ctx.effect(
+      () => ctx.locale.register(namespace, { zh, en }),
+      'dsh-connect-xiaohuanxiong: settings copy',
+    )
+    const t = ctx.locale.bind(namespace) as XiaohuanxiongCardInjected['t']
+
+    const softGet = (service: string): unknown =>
+      (ctx as unknown as { get(name: string): unknown }).get(service)
+
+    let settingsScope: SettingsScopeLike | undefined
+    const forms = softGet('configForms') as
+      | {
+          get(ns: string): SettingsScopeLike
+          whileServed?: (
+            namespaces: readonly string[],
+            register: (served: ReadonlySet<string>) => () => void,
+          ) => () => void
+        }
+      | undefined
+
+    let liveDisposers: Array<() => void> = []
+
+    const clearLiveDisposers = (): void => {
+      for (const dispose of liveDisposers) {
+        try {
+          dispose()
+        } catch {
+          // already disposed
+        }
+      }
+      liveDisposers = []
+    }
+
+    const registerSettingsSection = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('settings.section' as never, () => {
+          const disposers: Array<() => void> = []
+          const injected = (): XiaohuanxiongCardInjected & { surface: 'settings' } =>
+            settingsScope === undefined
+              ? { t, surface: 'settings' as const }
+              : { t, settingsScope, surface: 'settings' as const }
+
+          disposers.push(
+            (
+              ctx.slots as unknown as {
+                register(
+                  options: {
+                    name: string
+                    id: string
+                    order: number
+                    label: () => string
+                    locale: string
+                    inject: () => XiaohuanxiongCardInjected & { surface: 'settings' }
+                  },
+                  component: unknown,
+                ): () => void
+              }
+            ).register(
+              {
+                name: 'settings.section',
+                id: XIAOHUANXIONG_SETTINGS_SECTION_ID,
+                order: XIAOHUANXIONG_SETTINGS_SECTION_ORDER,
+                label: () => t('nav.panel'),
+                locale: namespace,
+                inject: injected,
+              },
+              XiaohuanxiongCard,
+            ),
+          )
+
+          try {
+            const iconInject = ctx.slots.inject('settings.section.icon' as never, () => {
+              const iconDisposer = (
+                ctx.slots as unknown as {
+                  register(
+                    options: { name: string; id: string; locale: string },
+                    component: unknown,
+                  ): () => void
+                }
+              ).register(
+                {
+                  name: 'settings.section.icon',
+                  id: XIAOHUANXIONG_SETTINGS_SECTION_ID,
+                  locale: namespace,
+                },
+                (iconProps: { size?: number; active?: boolean } | undefined) => {
+                  const edge = typeof iconProps?.size === 'number' ? iconProps.size : 16
+                  return h(PluginIcon, {
+                    size: edge,
+                    className: 'dsm-xiaohuanxiong-nav-icon',
+                    style: {
+                      borderRadius: '4px',
+                      opacity: iconProps?.active === false ? 0.75 : 1,
+                    },
+                  })
+                },
+              )
+              disposers.push(iconDisposer)
+              return iconDisposer
+            })
+            if (typeof iconInject === 'function') disposers.push(iconInject)
+          } catch (error: unknown) {
+            console.error(
+              '[dsh-connect-xiaohuanxiong] settings nav icon failed to register (page unaffected):',
+              error,
+            )
+          }
+
+          return () => {
+            for (const dispose of disposers) {
+              try {
+                dispose()
+              } catch {
+                // already disposed
+              }
+            }
+          }
+        })
+      } catch (error: unknown) {
+        console.error(
+          '[dsh-connect-xiaohuanxiong] settings section failed to register (host provider unaffected):',
+          error,
+        )
+        return undefined
+      }
+    }
+
+    const rebindSlots = (): void => {
+      clearLiveDisposers()
+      const sectionDisposer = registerSettingsSection()
+      if (typeof sectionDisposer === 'function') {
+        liveDisposers.push(sectionDisposer)
+      }
+    }
+
+    ctx.effect(() => () => clearLiveDisposers(), 'dsh-connect-xiaohuanxiong: dispose slots')
+
+    if (forms === undefined || typeof forms.whileServed !== 'function') {
+      settingsScope = forms?.get(XIAOHUANXIONG_SETTINGS_NS)
+      rebindSlots()
+      return
+    }
+
+    ctx.effect(
+      () =>
+        forms.whileServed!(XIAOHUANXIONG_SETTINGS_NAMESPACE_CANDIDATES, served => {
+          const ns =
+            XIAOHUANXIONG_SETTINGS_NAMESPACE_CANDIDATES.find(candidate => served.has(candidate)) ??
+            [...served].find(entry => /xiaohuanxiong/iu.test(entry))
+          settingsScope = ns === undefined ? undefined : forms.get(ns)
+          rebindSlots()
+          return () => clearLiveDisposers()
+        }),
+      'dsh-connect-xiaohuanxiong: settings namespace binding',
+    )
+
+    rebindSlots()
+  } catch (error: unknown) {
+    console.error(
+      '[dsh-connect-xiaohuanxiong] client card failed to load (host provider unaffected):',
+      error,
+    )
+  }
+}

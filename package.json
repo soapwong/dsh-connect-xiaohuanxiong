@@ -1,0 +1,152 @@
+{
+  "name": "dsh-connect-xiaohuanxiong",
+  "displayName": "DSH Connect Xiaohuanxiong",
+  "description": "将商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）模型接入 DeepSeek Harness（dsh）：支持桌面端本机凭据自动识别与一键导入、浏览器回环 OAuth 登录、扫码登录与手动 Token 配置，通过本地回环兼容层提供实时模型目录同步、思考档位映射、流式推理与工具调用。",
+  "version": "0.1.0",
+  "author": "soaphuang",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "xiaohuanxiong",
+    "raccoon",
+    "sensetime",
+    "model-provider"
+  ],
+  "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.1.7-rc.1 <0.4.0-0"
+  },
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-connect-xiaohuanxiong": "lib/bin.js"
+  },
+  "icon": "icons/dsh-connect-xiaohuanxiong-128.png",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.20.0"
+  },
+  "files": [
+    "lib",
+    "icons",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prepack": "npm run build && node scripts/check-pii.mjs",
+    "build": "tsdown && node scripts/verify-entry-artifacts.mjs",
+    "verify:entries": "node scripts/verify-entry-artifacts.mjs",
+    "check:pii": "node scripts/check-pii.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
+    "check": "npm run typecheck && npm run build && npm run check:pii && npm test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/soapwong/dsh-connect-xiaohuanxiong.git"
+  },
+  "homepage": "https://github.com/soapwong/dsh-connect-xiaohuanxiong#readme",
+  "bugs": {
+    "url": "https://github.com/soapwong/dsh-connect-xiaohuanxiong/issues"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.1-rc.1 <5.0.0 || >=4.0.2 <5.0.0",
+    "@deepseek-ai/dsh-atomic-write": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-attachment": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-locale": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-primitives": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-renderer": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-settings": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-home-paths": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm-pi-ai": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-settings": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.1-rc.1 <4.0.0 || >=3.18.2 <4.0.0",
+    "@earendil-works/pi-ai": ">=0.85.0 <0.88.0 || >=1.0.0-0 <2.0.0",
+    "react": "^18.2.0 || ^19.3.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-attachment": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-primitives": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-renderer": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-slots": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-host-webserver": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh-atomic-write": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-attachment": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-locale": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-primitives": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-renderer": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-settings": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-home-paths": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm-pi-ai": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-settings": ">=0.1.7-rc.1 <0.4.0-0",
+    "@deepseek-ai/schemastery": "3.20.0",
+    "@earendil-works/pi-ai": ">=1.0.0-0 <2.0.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "~19.3.1",
+    "@types/react-dom": "~19.3.0",
+    "jsdom": "^29.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tsdown": "^0.22.2",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.8"
+  }
+}
