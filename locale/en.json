@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "dsh-connect-xiaohuanxiong",
-    "description": "Connects SenseTime Xiaohuanxiong (Raccoon) models to DeepSeek Harness (dsh) through a local loopback OpenAI-compatible shim, supporting automatic desktop credential detection, one-click import, browser loopback OAuth, QR code sign-in, live model catalog discovery, reasoning effort mapping, streaming inference, and tool calling."
+    "description": "Connects SenseTime Xiaohuanxiong (Raccoon) models to DeepSeek Harness (dsh) with multi-account pool & auto-failover, read-only points overview & composer popover, model multipliers/vision overrides, native MCP web search, and native image generation."
   }
 }

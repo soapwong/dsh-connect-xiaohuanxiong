@@ -3,28 +3,41 @@ import type { CSSProperties, JSX } from 'react'
 import {
   LOGIN_POLL_INTERVAL_MS,
   withLoginAction,
+  withRouteAction,
+  XIAOHUANXIONG_ACCOUNTS_PATH,
   XIAOHUANXIONG_GITHUB_URL,
   XIAOHUANXIONG_LOGOUT_PATH,
   XIAOHUANXIONG_MODELS_REFRESH_PATH,
   XIAOHUANXIONG_PROBE_PATH,
   XIAOHUANXIONG_STATUS_PATH,
+  type RaccoonThinkingLevel,
+  type XiaohuanxiongCreditPosition,
   type XiaohuanxiongLoginPollResponse,
   type XiaohuanxiongLoginStartResponse,
   type XiaohuanxiongProbeResponse,
+  type XiaohuanxiongWebAccountSummary,
+  type XiaohuanxiongWebFeatures,
   type XiaohuanxiongWebModel,
   type XiaohuanxiongWebStatus,
 } from '../status-paths.ts'
+import { AccountPoolSection } from './AccountPoolSection.tsx'
+import { AccountTransferSection } from './AccountTransferSection.tsx'
+import { formatPointsCount, XIAOHUANXIONG_WEB_HOME_URL } from './ComposerPoints.tsx'
 import { PluginIcon } from './icon.ts'
 import type { XiaohuanxiongSettingsKey } from './locales.ts'
 import { resolveRequestUrl } from './request-url.ts'
+import {
+  isScopeWritable,
+  readScopeObject,
+  writeSettingField,
+  type SettingsScopeLike,
+} from './settings-scope.ts'
+import { formatMultiplier, resolveLiveModelBilling } from './XiaohuanxiongModelLabel.tsx'
 
-export interface SettingsScopeLike {
-  set?: (key: string, value: unknown) => Promise<unknown> | unknown
-  save?: (patch: Record<string, unknown>) => Promise<unknown> | unknown
-}
+export type { SettingsScopeLike }
 
 export interface XiaohuanxiongCardInjected {
-  t: (key: XiaohuanxiongSettingsKey) => string
+  t: (key: XiaohuanxiongSettingsKey, params?: Record<string, unknown>) => string
   settingsScope?: SettingsScopeLike | undefined
   surface?: 'settings' | 'standalone'
 }
@@ -48,10 +61,38 @@ type ActiveLoginFlow =
     }
   | { kind: 'manual' }
 
+const DEFAULT_FEATURES: XiaohuanxiongWebFeatures = {
+  enableWebSearch: false,
+  enableImageTool: false,
+  showCreditsInMainUi: true,
+  creditPosition: 'composer',
+  showTurnPoints: true,
+}
+
+const THINKING_LEVEL_OPTIONS: readonly ('' | RaccoonThinkingLevel)[] = [
+  '',
+  'off',
+  'level_1',
+  'level_2',
+  'level_3',
+  'level_4',
+  'level_5',
+]
+
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
   if (n >= 1024) return `${Math.round(n / 1024)}K`
   return String(n)
+}
+
+function buildImageOverrideMap(models: readonly XiaohuanxiongWebModel[]): Record<string, boolean> {
+  const out: Record<string, boolean> = {}
+  for (const model of models) {
+    if (model.imageInputOverride !== undefined) {
+      out[model.id] = model.imageInputOverride
+    }
+  }
+  return out
 }
 
 const STYLES: Readonly<Record<string, CSSProperties>> = {
@@ -61,13 +102,13 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
     gap: '16px',
     fontSize: '13px',
     lineHeight: 1.5,
-    color: 'var(--dsh-fg, inherit)',
+    color: 'var(--dsw-alias-label-primary, var(--dsh-fg, inherit))',
   },
   card: {
-    border: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.25))',
+    border: '1px solid var(--dsw-alias-border-l2, var(--dsh-border, rgba(148, 163, 184, 0.25)))',
     borderRadius: '10px',
     padding: '14px 16px',
-    background: 'var(--dsh-surface, rgba(15, 23, 42, 0.03))',
+    background: 'var(--dsw-alias-bg-layer-2, var(--dsh-surface, rgba(15, 23, 42, 0.03)))',
   },
   headerRow: {
     display: 'flex',
@@ -89,7 +130,7 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
     fontSize: '11px',
     fontWeight: 600,
     background: 'rgba(16, 185, 129, 0.16)',
-    color: '#10b981',
+    color: 'var(--dsw-alias-state-success-primary, #10b981)',
   },
   badgeWarn: {
     display: 'inline-flex',
@@ -99,7 +140,7 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
     fontSize: '11px',
     fontWeight: 600,
     background: 'rgba(245, 158, 11, 0.16)',
-    color: '#d97706',
+    color: 'var(--dsw-alias-state-warn-primary, #d97706)',
   },
   badgeInfo: {
     display: 'inline-flex',
@@ -109,7 +150,7 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
     fontSize: '11px',
     fontWeight: 500,
     background: 'rgba(59, 130, 246, 0.14)',
-    color: '#3b82f6',
+    color: 'var(--dsw-alias-state-business-primary, #3b82f6)',
   },
   btnRow: {
     display: 'flex',
@@ -130,10 +171,19 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
   btnSecondary: {
     padding: '6px 12px',
     borderRadius: '7px',
-    border: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.35))',
+    border: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.35))',
     background: 'transparent',
     color: 'inherit',
     fontSize: '12px',
+    cursor: 'pointer',
+  },
+  btnSmall: {
+    padding: '3px 8px',
+    borderRadius: '6px',
+    border: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.35))',
+    background: 'transparent',
+    color: 'inherit',
+    fontSize: '11px',
     cursor: 'pointer',
   },
   input: {
@@ -141,10 +191,18 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
     boxSizing: 'border-box',
     padding: '7px 10px',
     borderRadius: '7px',
-    border: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.35))',
+    border: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.35))',
     background: 'transparent',
     color: 'inherit',
     fontSize: '12px',
+  },
+  selectSmall: {
+    padding: '3px 7px',
+    borderRadius: '6px',
+    border: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.35))',
+    background: 'transparent',
+    color: 'inherit',
+    fontSize: '11px',
   },
   table: {
     width: '100%',
@@ -155,36 +213,32 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
   th: {
     textAlign: 'left',
     padding: '6px 8px',
-    borderBottom: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.25))',
+    borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.25))',
     opacity: 0.78,
     fontWeight: 600,
   },
   td: {
     padding: '7px 8px',
-    borderBottom: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.14))',
+    borderBottom: '1px solid var(--dsw-alias-border-l1, rgba(148, 163, 184, 0.14))',
     verticalAlign: 'middle',
   },
-}
-
-async function writeSettingField(
-  scope: SettingsScopeLike | undefined,
-  key: string,
-  value: unknown,
-): Promise<boolean> {
-  if (scope === undefined) return false
-  try {
-    if (typeof scope.set === 'function') {
-      await scope.set(key, value)
-      return true
-    }
-    if (typeof scope.save === 'function') {
-      await scope.save({ [key]: value })
-      return true
-    }
-  } catch {
-    return false
-  }
-  return false
+  pointsBar: {
+    marginTop: '10px',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    border: '1px solid var(--dsw-alias-border-l1, rgba(148, 163, 184, 0.22))',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+    fontSize: '12px',
+  },
+  pointsMetrics: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '12px',
+    alignItems: 'center',
+    fontVariantNumeric: 'tabular-nums',
+  },
 }
 
 export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element {
@@ -198,6 +252,13 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
   const [manualIdentity, setManualIdentity] = useState('')
   const [probeModelId, setProbeModelId] = useState('raccoon-090dd3')
   const [probeResult, setProbeResult] = useState<XiaohuanxiongProbeResponse | null>(null)
+  const [thinkingDraft, setThinkingDraft] = useState<'' | RaccoonThinkingLevel>(() => {
+    const raw = readScopeObject(settingsScope)['defaultThinkingLevel']
+    return typeof raw === 'string' &&
+      (THINKING_LEVEL_OPTIONS as readonly string[]).includes(raw)
+      ? (raw as '' | RaccoonThinkingLevel)
+      : ''
+  })
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -207,10 +268,32 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
     }
   }, [])
 
-  const loadStatus = useCallback(async () => {
+  useEffect(() => {
+    if (settingsScope === undefined || typeof settingsScope.subscribe !== 'function') return undefined
+    return settingsScope.subscribe(() => {
+      const raw = readScopeObject(settingsScope)['defaultThinkingLevel']
+      if (
+        typeof raw === 'string' &&
+        (THINKING_LEVEL_OPTIONS as readonly string[]).includes(raw)
+      ) {
+        setThinkingDraft(raw as '' | RaccoonThinkingLevel)
+      }
+    })
+  }, [settingsScope])
+
+  const loadStatus = useCallback(async (next?: XiaohuanxiongWebStatus) => {
+    if (next !== undefined) {
+      if (!mountedRef.current) return
+      setStatus(next)
+      if (next.defaultModelId) {
+        setProbeModelId(prev => (prev === '' ? next.defaultModelId : prev))
+      }
+      return
+    }
     try {
       const res = await fetch(resolveRequestUrl(XIAOHUANXIONG_STATUS_PATH), {
         headers: { accept: 'application/json' },
+        credentials: 'same-origin',
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = (await res.json()) as XiaohuanxiongWebStatus
@@ -244,6 +327,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
           const res = await fetch(resolveRequestUrl(withLoginAction(action)), {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({ loginId }),
           })
           if (!res.ok) return
@@ -259,7 +343,10 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
           }
           if (poll.status === 'success') {
             setLoginFlow({ kind: 'none' })
-            setNotice({ tone: 'ok', text: `${t('status.signedIn')} (${poll.account?.userId ?? 'OK'})` })
+            setNotice({
+              tone: 'ok',
+              text: `${t('status.signedIn')} (${poll.account?.userName ?? poll.account?.userId ?? 'OK'})`,
+            })
             await loadStatus()
           } else {
             setLoginFlow({ kind: 'none' })
@@ -272,7 +359,46 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
     }, LOGIN_POLL_INTERVAL_MS)
 
     return () => clearInterval(timer)
-  }, [loginFlow.kind, loginFlow.kind === 'qr' || loginFlow.kind === 'browser' ? loginFlow.loginId : '', loadStatus, t])
+  }, [
+    loginFlow.kind,
+    loginFlow.kind === 'qr' || loginFlow.kind === 'browser' ? loginFlow.loginId : '',
+    loadStatus,
+    t,
+  ])
+
+  const postAccountAction = async (
+    action: 'select' | 'remove' | 'switch-org' | 'refresh-points',
+    payload: Record<string, unknown>,
+    successLabel: string,
+  ): Promise<void> => {
+    setBusy(true)
+    setNotice(null)
+    try {
+      const res = await fetch(
+        resolveRequestUrl(withRouteAction(XIAOHUANXIONG_ACCOUNTS_PATH, action)),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify(payload),
+        },
+      )
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+        status?: XiaohuanxiongWebStatus
+      }
+      if (!res.ok || body.ok === false) {
+        throw new Error(body.error ?? `HTTP ${res.status}`)
+      }
+      setNotice({ tone: 'ok', text: successLabel })
+      await loadStatus(body.status)
+    } catch (err: unknown) {
+      setNotice({ tone: 'err', text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }
 
   const handleImportDesktop = async (): Promise<void> => {
     setBusy(true)
@@ -281,6 +407,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(withLoginAction('import')), {
         method: 'POST',
         headers: { accept: 'application/json' },
+        credentials: 'same-origin',
       })
       const body = (await res.json()) as { ok?: boolean; error?: string }
       if (!res.ok || body.ok === false) {
@@ -303,6 +430,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(withLoginAction('qr-start')), {
         method: 'POST',
         headers: { accept: 'application/json' },
+        credentials: 'same-origin',
       })
       const body = (await res.json()) as XiaohuanxiongLoginStartResponse & { error?: string }
       if (!res.ok || !body.loginId) throw new Error(body.error ?? `HTTP ${res.status}`)
@@ -329,6 +457,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(withLoginAction('browser-start')), {
         method: 'POST',
         headers: { accept: 'application/json' },
+        credentials: 'same-origin',
       })
       const body = (await res.json()) as XiaohuanxiongLoginStartResponse & { error?: string }
       if (!res.ok || !body.loginId) {
@@ -361,6 +490,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(withLoginAction('token')), {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({
           accessToken: manualAccess.trim(),
           ...(manualRefresh.trim() === '' ? {} : { refreshToken: manualRefresh.trim() }),
@@ -389,6 +519,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(XIAOHUANXIONG_LOGOUT_PATH), {
         method: 'POST',
         headers: { accept: 'application/json' },
+        credentials: 'same-origin',
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       setNotice({ tone: 'ok', text: t('status.signedOut') })
@@ -407,6 +538,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(XIAOHUANXIONG_MODELS_REFRESH_PATH), {
         method: 'POST',
         headers: { accept: 'application/json' },
+        credentials: 'same-origin',
       })
       const body = (await res.json()) as XiaohuanxiongWebStatus & { error?: string }
       if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`)
@@ -428,6 +560,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       const res = await fetch(resolveRequestUrl(XIAOHUANXIONG_PROBE_PATH), {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ model: probeModelId }),
       })
       const body = (await res.json()) as XiaohuanxiongProbeResponse
@@ -446,16 +579,13 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
     }
   }
 
-  const handleToggleBooleanPref = async (
-    field: 'enabled' | 'autoImportDesktop' | 'includeHiddenModels',
-    nextVal: boolean,
-  ): Promise<void> => {
-    await writeSettingField(settingsScope, field, nextVal)
+  const handleWritePref = async (key: string, value: unknown): Promise<void> => {
+    await writeSettingField(settingsScope, key, value)
     await loadStatus()
   }
 
   const handleToggleModel = async (model: XiaohuanxiongWebModel): Promise<void> => {
-    if (!status || !settingsScope) return
+    if (!status || !isScopeWritable(settingsScope)) return
     const currentActive = status.models.filter(m => m.enabled).map(m => m.id)
     const nextIds = model.enabled
       ? currentActive.filter(id => id !== model.id)
@@ -465,16 +595,47 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
     await loadStatus()
   }
 
+  const handleModelImageInputChange = async (
+    model: XiaohuanxiongWebModel,
+    choice: 'auto' | 'on' | 'off',
+  ): Promise<void> => {
+    if (!status || !isScopeWritable(settingsScope)) return
+    const nextMap = buildImageOverrideMap(status.models)
+    if (choice === 'auto') {
+      delete nextMap[model.id]
+    } else {
+      nextMap[model.id] = choice === 'on'
+    }
+    await writeSettingField(settingsScope, 'modelImageInput', nextMap)
+    await loadStatus()
+  }
+
+  const handleSelectAllVisible = async (): Promise<void> => {
+    if (!status || !isScopeWritable(settingsScope)) return
+    const visibleIds = status.models
+      .filter(m => m.visible || m.id === status.defaultModelId)
+      .map(m => m.id)
+    if (visibleIds.length === 0) return
+    await writeSettingField(settingsScope, 'enabledModelIds', visibleIds)
+    await loadStatus()
+  }
+
   if (status === null) {
     return h('div', { className: 'dsm-xiaohuanxiong-root', style: STYLES['root'] }, t('status.loading'))
   }
 
+  const writable = isScopeWritable(settingsScope)
+  const features = status.features ?? DEFAULT_FEATURES
+  const accounts: readonly XiaohuanxiongWebAccountSummary[] = status.accounts ?? []
+  const recentBills = status.recentBills ?? []
   const sourceKey = `status.source.${status.account.source}` as XiaohuanxiongSettingsKey
+  const nowMs = Date.now()
 
   return h(
     'div',
     { className: 'dsm-xiaohuanxiong-root', style: STYLES['root'] },
-    // 1. Header & Account Card
+
+    // 1. Header, Read-Only Points Overview, Multi-Account Table & Add-Account Flows
     h(
       'section',
       { style: STYLES['card'] },
@@ -494,13 +655,23 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
         ),
         h(
           'div',
-          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
           h(
             'span',
             { style: status.account.signedIn ? STYLES['badgeOk'] : STYLES['badgeWarn'] },
             status.account.signedIn ? t('status.signedIn') : t('status.signedOut'),
           ),
           h('span', { style: STYLES['badgeInfo'] }, `v${status.pluginVersion}`),
+          h(
+            'a',
+            {
+              href: XIAOHUANXIONG_WEB_HOME_URL,
+              target: '_blank',
+              rel: 'noreferrer',
+              style: { fontSize: '12px', color: 'inherit', opacity: 0.85 },
+            },
+            t('accounts.openWeb'),
+          ),
           h(
             'a',
             {
@@ -513,31 +684,33 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
           ),
         ),
       ),
-      // Desktop detection pill
+
+      // Desktop detection summary
       h(
         'div',
         { style: { marginTop: '10px', fontSize: '12px', opacity: 0.88 } },
         status.desktopDetected ? `✓ ${t('status.desktopReady')}` : `• ${t('status.desktopMissing')}`,
       ),
-      // Signed-in account metadata
+
+      // Active account quick metadata
       status.account.signedIn
         ? h(
             'div',
             {
               style: {
-                marginTop: '10px',
+                marginTop: '8px',
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
                 gap: '8px',
                 fontSize: '12px',
               },
             },
             h('div', null, `${t('status.signedIn')}: `, h('b', null, t(sourceKey))),
-            status.account.userId
-              ? h('div', null, `${t('account.userId')}: `, h('code', null, status.account.userId))
-              : null,
             status.account.userName
               ? h('div', null, `${t('account.userName')}: `, h('b', null, status.account.userName))
+              : null,
+            status.account.userId
+              ? h('div', null, `${t('account.userId')}: `, h('code', null, status.account.userId))
               : null,
             h(
               'div',
@@ -564,7 +737,292 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
               : null,
           )
         : null,
-      // Auth action buttons
+
+      // Read-only points breakdown + plain web link (no CAPTCHA-gated auto check-in button)
+      status.account.signedIn
+        ? h(
+            'div',
+            { style: STYLES['pointsBar'] },
+            h(
+              'div',
+              { style: STYLES['headerRow'] },
+              h(
+                'div',
+                { style: STYLES['pointsMetrics'] },
+                h(
+                  'span',
+                  null,
+                  `${t('points.available')}: `,
+                  h('b', { style: { fontSize: '14px' } }, formatPointsCount(status.points?.availablePoints)),
+                ),
+                h(
+                  'span',
+                  { style: { opacity: 0.85 } },
+                  `${t('points.daily')}: ${formatPointsCount(status.points?.dailyPoints)}`,
+                ),
+                h(
+                  'span',
+                  { style: { opacity: 0.85 } },
+                  `${t('points.reward')}: ${formatPointsCount(status.points?.rewardPoints)}`,
+                ),
+                status.points !== undefined && status.points.monthlyPoints > 0
+                  ? h(
+                      'span',
+                      { style: { opacity: 0.85 } },
+                      `${t('points.monthly')}: ${formatPointsCount(status.points.monthlyPoints)}`,
+                    )
+                  : null,
+                status.points !== undefined && status.points.topupPoints > 0
+                  ? h(
+                      'span',
+                      { style: { opacity: 0.85 } },
+                      `${t('points.topup')}: ${formatPointsCount(status.points.topupPoints)}`,
+                    )
+                  : null,
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: busy,
+                  style: STYLES['btnSmall'],
+                  onClick: () =>
+                    void postAccountAction(
+                      'refresh-points',
+                      status.activeAccountId ? { accountId: status.activeAccountId } : {},
+                      t('accounts.refreshPoints'),
+                    ),
+                },
+                t('accounts.refreshPoints'),
+              ),
+            ),
+            h(
+              'div',
+              { style: { fontSize: '11px', opacity: 0.78, display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+              h('span', null, t('points.readonlyNote')),
+              h(
+                'a',
+                {
+                  href: XIAOHUANXIONG_WEB_HOME_URL,
+                  target: '_blank',
+                  rel: 'noreferrer',
+                  style: { color: 'inherit' },
+                },
+                XIAOHUANXIONG_WEB_HOME_URL,
+              ),
+            ),
+            // Collapsible recent bills
+            h(
+              'details',
+              { style: { marginTop: '4px', fontSize: '12px' } },
+              h(
+                'summary',
+                { style: { cursor: 'pointer', fontWeight: 600 } },
+                `${t('bills.title')} (${recentBills.length})`,
+              ),
+              recentBills.length === 0
+                ? h('div', { style: { marginTop: '6px', opacity: 0.75 } }, t('bills.empty'))
+                : h(
+                    'table',
+                    { style: STYLES['table'] },
+                    h(
+                      'tbody',
+                      null,
+                      ...recentBills.map(bill =>
+                        h(
+                          'tr',
+                          { key: bill.billId },
+                          h(
+                            'td',
+                            { style: STYLES['td'] },
+                            h('div', { style: { fontWeight: 500 } }, bill.eventName || bill.bizType || bill.billId),
+                            bill.subtitle
+                              ? h('div', { style: { opacity: 0.7, fontSize: '11px' } }, bill.subtitle)
+                              : null,
+                          ),
+                          h(
+                            'td',
+                            {
+                              style: {
+                                ...STYLES['td'],
+                                textAlign: 'right',
+                                fontVariantNumeric: 'tabular-nums',
+                                color: bill.points >= 0 ? '#10b981' : 'inherit',
+                              },
+                            },
+                            `${bill.points > 0 ? '+' : ''}${formatPointsCount(bill.points)}`,
+                          ),
+                          h(
+                            'td',
+                            { style: { ...STYLES['td'], textAlign: 'right', opacity: 0.72, fontSize: '11px' } },
+                            bill.createdAt,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+            ),
+          )
+        : null,
+
+      // Multi-account table
+      h(
+        'div',
+        { style: { marginTop: '14px' } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+          h('span', { style: { fontWeight: 700, fontSize: '13px' } }, `${t('accounts.title')} (${accounts.length})`),
+          h('span', { style: { fontSize: '11px', opacity: 0.72 } }, t('accounts.addHint')),
+        ),
+        accounts.length === 0
+          ? h('div', { style: { marginTop: '6px', fontSize: '12px', opacity: 0.75 } }, t('accounts.empty'))
+          : h(
+              'table',
+              { style: STYLES['table'] },
+              h(
+                'thead',
+                null,
+                h(
+                  'tr',
+                  null,
+                  h('th', { style: STYLES['th'] }, t('accounts.col.account')),
+                  h('th', { style: STYLES['th'] }, t('accounts.col.points')),
+                  h('th', { style: STYLES['th'] }, t('accounts.col.status')),
+                  h('th', { style: STYLES['th'] }, t('accounts.col.actions')),
+                ),
+              ),
+              h(
+                'tbody',
+                null,
+                ...accounts.map(acc => {
+                  const displayName = acc.userName || acc.accountId
+                  const hasOrgs = acc.orgs !== undefined && acc.orgs.length > 0
+                  const workspace =
+                    acc.orgName ||
+                    (acc.officeIdentity === 'personal' ? t('accounts.personal') : acc.officeIdentity)
+                  const ptsTooltip =
+                    acc.points === undefined
+                      ? undefined
+                      : `${t('points.daily')}: ${formatPointsCount(acc.points.dailyPoints)} · ${t('points.reward')}: ${formatPointsCount(acc.points.rewardPoints)}`
+
+                  return h(
+                    'tr',
+                    { key: acc.accountId },
+                    h(
+                      'td',
+                      { style: STYLES['td'] },
+                      h('div', { style: { fontWeight: 600 } }, displayName),
+                      hasOrgs
+                        ? h(
+                            'div',
+                            { style: { marginTop: '4px', display: 'flex', alignItems: 'center', gap: '6px' } },
+                            h('span', { style: { fontSize: '11px', opacity: 0.72 } }, `${t('accounts.switchOrg')}:`),
+                            h(
+                              'select',
+                              {
+                                value: acc.officeIdentity,
+                                disabled: busy,
+                                style: STYLES['selectSmall'],
+                                onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                                  const nextOffice = e.target.value
+                                  const org = acc.orgs?.find(o => o.orgCode === nextOffice)
+                                  void postAccountAction(
+                                    'switch-org',
+                                    {
+                                      accountId: acc.accountId,
+                                      officeIdentity: nextOffice,
+                                      ...(org === undefined ? {} : { orgName: org.orgName }),
+                                    },
+                                    `${t('accounts.switchOrg')}: ${org?.orgName ?? nextOffice}`,
+                                  )
+                                },
+                              },
+                              h('option', { value: 'personal' }, t('accounts.personal')),
+                              ...(acc.orgs ?? []).map(org =>
+                                h(
+                                  'option',
+                                  { key: org.orgCode, value: org.orgCode },
+                                  `${org.orgName} (${org.orgCode})`,
+                                ),
+                              ),
+                            ),
+                          )
+                        : h('div', { style: { fontSize: '11px', opacity: 0.72 } }, workspace),
+                    ),
+                    h(
+                      'td',
+                      {
+                        style: { ...STYLES['td'], fontVariantNumeric: 'tabular-nums' },
+                        title: ptsTooltip,
+                      },
+                      formatPointsCount(acc.points?.availablePoints),
+                    ),
+                    h(
+                      'td',
+                      { style: STYLES['td'] },
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
+                        acc.isActive
+                          ? h('span', { style: STYLES['badgeOk'] }, t('accounts.active'))
+                          : null,
+                        acc.expiresAtMs
+                          ? h(
+                              'span',
+                              { style: STYLES['badgeInfo'] },
+                              new Date(acc.expiresAtMs).toISOString().slice(0, 10),
+                            )
+                          : null,
+                      ),
+                    ),
+                    h(
+                      'td',
+                      { style: STYLES['td'] },
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                        !acc.isActive
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                disabled: busy,
+                                style: STYLES['btnSmall'],
+                                onClick: () =>
+                                  void postAccountAction(
+                                    'select',
+                                    { accountId: acc.accountId },
+                                    `${t('accounts.active')}: ${displayName}`,
+                                  ),
+                              },
+                              t('accounts.switch'),
+                            )
+                          : null,
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled: busy,
+                            style: STYLES['btnSmall'],
+                            onClick: () =>
+                              void postAccountAction(
+                                'remove',
+                                { accountId: acc.accountId },
+                                `${t('accounts.remove')}: ${displayName}`,
+                              ),
+                          },
+                          t('accounts.remove'),
+                        ),
+                      ),
+                    ),
+                  )
+                }),
+              ),
+            ),
+      ),
+
+      // Add-account & logout toolbar
       h(
         'div',
         { style: STYLES['btnRow'] },
@@ -622,6 +1080,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             )
           : null,
       ),
+
       // Active QR panel
       loginFlow.kind === 'qr'
         ? h(
@@ -631,7 +1090,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                 marginTop: '12px',
                 padding: '12px',
                 borderRadius: '8px',
-                border: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.3))',
+                border: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.3))',
                 display: 'flex',
                 flexDirection: 'column',
                 alignItems: 'flex-start',
@@ -668,6 +1127,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             ),
           )
         : null,
+
       // Active Browser OAuth panel
       loginFlow.kind === 'browser'
         ? h(
@@ -677,7 +1137,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                 marginTop: '12px',
                 padding: '12px',
                 borderRadius: '8px',
-                border: '1px solid var(--dsh-border, rgba(148, 163, 184, 0.3))',
+                border: '1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.3))',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: '8px',
@@ -704,6 +1164,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             ),
           )
         : null,
+
       // Manual Token Form
       loginFlow.kind === 'manual'
         ? h(
@@ -762,6 +1223,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             ),
           )
         : null,
+
       // Feedback banner
       notice !== null
         ? h(
@@ -783,23 +1245,43 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
         : null,
     ),
 
-    // 2. Preferences & Connectivity Probe
+    // 2. Multi-Account Pool & Auto-Failover
+    status.pool !== undefined
+      ? h(AccountPoolSection, {
+          t,
+          pool: status.pool,
+          models: status.models,
+          settingsScope,
+          busy,
+          onStatusUpdate: loadStatus,
+        })
+      : null,
+
+    // 3. Batch Account Export / Import
+    h(AccountTransferSection, {
+      t,
+      accounts,
+      busy,
+      onStatusUpdate: loadStatus,
+    }),
+
+    // 4. Preferences, Capabilities & Connectivity Probe
     h(
       'section',
       { style: STYLES['card'] },
       h('div', { style: { fontWeight: 700, marginBottom: '8px' } }, t('prefs.title')),
       h(
         'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px' } },
+        { style: { display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12px' } },
         h(
           'label',
           { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
           h('input', {
             type: 'checkbox',
             checked: status.providerEnabled,
-            disabled: settingsScope === undefined,
+            disabled: !writable,
             onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-              void handleToggleBooleanPref('enabled', e.target.checked),
+              void handleWritePref('enabled', e.target.checked),
           }),
           t('prefs.providerEnabled'),
         ),
@@ -809,9 +1291,9 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
           h('input', {
             type: 'checkbox',
             checked: status.autoImportDesktop,
-            disabled: settingsScope === undefined,
+            disabled: !writable,
             onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-              void handleToggleBooleanPref('autoImportDesktop', e.target.checked),
+              void handleWritePref('autoImportDesktop', e.target.checked),
           }),
           t('prefs.autoImportDesktop'),
         ),
@@ -821,14 +1303,105 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
           h('input', {
             type: 'checkbox',
             checked: status.includeHiddenModels,
-            disabled: settingsScope === undefined,
+            disabled: !writable,
             onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-              void handleToggleBooleanPref('includeHiddenModels', e.target.checked),
+              void handleWritePref('includeHiddenModels', e.target.checked),
           }),
           t('prefs.includeHidden'),
         ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: features.enableWebSearch,
+            disabled: !writable,
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+              void handleWritePref('enableWebSearch', e.target.checked),
+          }),
+          t('prefs.enableWebSearch'),
+        ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: features.enableImageTool,
+            disabled: !writable,
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+              void handleWritePref('enableImageTool', e.target.checked),
+          }),
+          t('prefs.enableImageTool'),
+        ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: features.showCreditsInMainUi,
+            disabled: !writable,
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+              void handleWritePref('showCreditsInMainUi', e.target.checked),
+          }),
+          t('prefs.showCreditsInMainUi'),
+        ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px', paddingLeft: '22px' } },
+          h('span', null, `${t('prefs.creditPosition')}:`),
+          h(
+            'select',
+            {
+              value: features.creditPosition,
+              disabled: !writable || !features.showCreditsInMainUi,
+              style: STYLES['selectSmall'],
+              onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                void handleWritePref('creditPosition', e.target.value as XiaohuanxiongCreditPosition),
+            },
+            h('option', { value: 'composer' }, t('prefs.creditPosition.composer')),
+            h('option', { value: 'stats' }, t('prefs.creditPosition.stats')),
+          ),
+        ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: features.showTurnPoints,
+            disabled: !writable,
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+              void handleWritePref('showTurnPoints', e.target.checked),
+          }),
+          t('prefs.showTurnPoints'),
+        ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h('span', null, `${t('prefs.defaultThinking')}:`),
+          h(
+            'select',
+            {
+              value: thinkingDraft,
+              disabled: !writable,
+              style: STYLES['selectSmall'],
+              onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                const next = e.target.value as '' | RaccoonThinkingLevel
+                setThinkingDraft(next)
+                void handleWritePref('defaultThinkingLevel', next)
+              },
+            },
+            h('option', { value: '' }, t('prefs.thinkingAuto')),
+            h('option', { value: 'off' }, t('prefs.thinkingOff')),
+            h('option', { value: 'level_1' }, 'level_1'),
+            h('option', { value: 'level_2' }, 'level_2'),
+            h('option', { value: 'level_3' }, 'level_3'),
+            h('option', { value: 'level_4' }, 'level_4'),
+            h('option', { value: 'level_5' }, 'level_5'),
+          ),
+        ),
       ),
-      // Probe toolbar
+
+      // Single-model connectivity probe toolbar
       h(
         'div',
         { style: { ...STYLES['btnRow'], alignItems: 'center', marginTop: '12px' } },
@@ -867,7 +1440,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       ),
     ),
 
-    // 3. Model Catalog Table
+    // 5. Model Catalog & Per-Model Vision Input Table
     h(
       'section',
       { style: STYLES['card'] },
@@ -897,18 +1470,26 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             },
             t('action.refreshModels'),
           ),
-          settingsScope !== undefined
+          writable
             ? h(
                 'button',
                 {
                   type: 'button',
                   disabled: busy,
                   style: STYLES['btnSecondary'],
-                  onClick: () => {
-                    void writeSettingField(settingsScope, 'enabledModelIds', []).then(() =>
-                      loadStatus(),
-                    )
-                  },
+                  onClick: () => void handleSelectAllVisible(),
+                },
+                t('models.selectAll'),
+              )
+            : null,
+          writable
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: busy,
+                  style: STYLES['btnSecondary'],
+                  onClick: () => void handleWritePref('enabledModelIds', []),
                 },
                 t('models.resetDefault'),
               )
@@ -928,14 +1509,22 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             h('th', { style: STYLES['th'] }, t('models.col.model')),
             h('th', { style: STYLES['th'] }, t('models.col.context')),
             h('th', { style: STYLES['th'] }, t('models.col.capabilities')),
+            h('th', { style: STYLES['th'] }, t('models.col.imageInput')),
             h('th', { style: STYLES['th'] }, t('models.col.multiplier')),
           ),
         ),
         h(
           'tbody',
           null,
-          ...status.models.map(model =>
-            h(
+          ...status.models.map(model => {
+            const billing = resolveLiveModelBilling(model, nowMs)
+            const imageChoice: 'auto' | 'on' | 'off' =
+              model.imageInputOverride === undefined
+                ? 'auto'
+                : model.imageInputOverride
+                  ? 'on'
+                  : 'off'
+            return h(
               'tr',
               { key: model.id },
               h(
@@ -944,7 +1533,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                 h('input', {
                   type: 'checkbox',
                   checked: model.enabled,
-                  disabled: settingsScope === undefined,
+                  disabled: !writable,
                   onChange: () => void handleToggleModel(model),
                 }),
               ),
@@ -965,7 +1554,9 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                 h(
                   'div',
                   { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
-                  model.multimodal ? h('span', { style: STYLES['badgeInfo'] }, 'Vision') : null,
+                  model.imageInputEnabled
+                    ? h('span', { style: STYLES['badgeInfo'] }, 'Vision')
+                    : null,
                   h(
                     'span',
                     { style: STYLES['badgeInfo'] },
@@ -979,23 +1570,61 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                 'td',
                 { style: STYLES['td'] },
                 h(
-                  'span',
+                  'select',
                   {
-                    style:
-                      model.billingEffectiveMultiplier === 0
-                        ? STYLES['badgeOk']
-                        : STYLES['badgeInfo'],
+                    value: imageChoice,
+                    disabled: !writable,
+                    style: STYLES['selectSmall'],
+                    onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                      void handleModelImageInputChange(
+                        model,
+                        e.target.value as 'auto' | 'on' | 'off',
+                      ),
                   },
-                  `x${model.billingEffectiveMultiplier.toFixed(2)}${model.billingStatusNote ? ` (${model.billingStatusNote})` : ''}`,
+                  h(
+                    'option',
+                    { value: 'auto' },
+                    `${t('models.imageAuto')} (${model.multimodal ? 'ON' : 'OFF'})`,
+                  ),
+                  h('option', { value: 'on' }, t('models.imageOn')),
+                  h('option', { value: 'off' }, t('models.imageOff')),
                 ),
               ),
-            ),
-          ),
+              h(
+                'td',
+                { style: STYLES['td'] },
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' } },
+                  h(
+                    'span',
+                    {
+                      style: billing.isFree ? STYLES['badgeOk'] : STYLES['badgeInfo'],
+                    },
+                    formatMultiplier(billing.effectiveMultiplier),
+                  ),
+                  billing.isFree
+                    ? h(
+                        'span',
+                        { style: STYLES['badgeOk'], title: billing.promoTooltip },
+                        billing.promoText ?? t('models.promoFree'),
+                      )
+                    : billing.isDiscounted
+                      ? h(
+                          'span',
+                          { style: STYLES['badgeWarn'], title: billing.promoTooltip },
+                          billing.promoText ?? t('models.promoDiscount'),
+                        )
+                      : null,
+                ),
+              ),
+            )
+          }),
         ),
       ),
     ),
 
-    // 4. Searched Desktop Paths summary
+    // 6. Searched Desktop Paths summary
     h(
       'details',
       { style: { ...STYLES['card'], fontSize: '12px' } },

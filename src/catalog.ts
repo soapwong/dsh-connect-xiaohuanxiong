@@ -7,6 +7,7 @@ import {
   XIAOHUANXIONG_PROVIDER,
   XIAOHUANXIONG_PROVIDER_DISPLAY_NAME,
   type RaccoonThinkingLevel,
+  type XiaohuanxiongBillingDiscount,
   type XiaohuanxiongWebModel,
 } from './status-paths.ts'
 
@@ -47,6 +48,7 @@ export interface XiaohuanxiongModelInfo {
   billingEffectiveMultiplier: number
   billingStatus: string
   billingStatusNote?: string
+  billingDiscounts?: readonly XiaohuanxiongBillingDiscount[]
 }
 
 export interface ParsedModelCatalog {
@@ -304,8 +306,92 @@ export function isRaccoonThinkingLevel(value: unknown): value is RaccoonThinking
   return typeof value === 'string' && (RACCOON_THINKING_LEVELS as readonly string[]).includes(value)
 }
 
-export function xiaohuanxiongInputModalities(info: XiaohuanxiongModelInfo): ('text' | 'image')[] {
-  return info.multimodal ? ['text', 'image'] : ['text']
+export function xiaohuanxiongInputModalities(
+  info: XiaohuanxiongModelInfo,
+  imageInputOverride?: boolean,
+): ('text' | 'image')[] {
+  const enableImage = imageInputOverride !== undefined ? imageInputOverride : info.multimodal
+  return enableImage ? ['text', 'image'] : ['text']
+}
+
+export interface EffectiveBillingSnapshot {
+  multiplier: number
+  effectiveMultiplier: number
+  status: string
+  note?: string
+  isFree: boolean
+}
+
+function isDiscountActiveAt(discount: XiaohuanxiongBillingDiscount, nowMs: number): boolean {
+  if (!discount.active) return false
+  if (discount.startAt !== undefined) {
+    const start = Date.parse(discount.startAt)
+    if (Number.isFinite(start) && nowMs < start) return false
+  }
+  if (discount.endAt !== undefined) {
+    const end = Date.parse(discount.endAt)
+    if (Number.isFinite(end) && nowMs > end) return false
+  }
+  return true
+}
+
+/**
+ * Evaluate a model's live billing multiplier and promo status at `nowMs`.
+ * When all time-bounded discounts have expired, reverts cleanly to base `billingMultiplier`.
+ */
+export function effectiveBillingOf(
+  info: XiaohuanxiongModelInfo,
+  nowMs = Date.now(),
+): EffectiveBillingSnapshot {
+  const base = Number.isFinite(info.billingMultiplier) ? info.billingMultiplier : 1
+  const discounts = info.billingDiscounts
+  if (discounts !== undefined && discounts.length > 0) {
+    const activeDiscounts = discounts.filter(d => isDiscountActiveAt(d, nowMs))
+    if (activeDiscounts.length === 0) {
+      return {
+        multiplier: base,
+        effectiveMultiplier: base,
+        status: 'normal',
+        isFree: base === 0,
+      }
+    }
+    const best = activeDiscounts.reduce((acc, cur) =>
+      cur.multiplier < acc.multiplier ? cur : acc,
+    )
+    const effective =
+      Number.isFinite(info.billingEffectiveMultiplier) && info.billingEffectiveMultiplier <= base
+        ? info.billingEffectiveMultiplier
+        : Number((base * best.multiplier).toFixed(4))
+    const status = effective === 0 ? 'limited_free' : info.billingStatus || 'discount'
+    const note = best.name || info.billingStatusNote
+    return {
+      multiplier: base,
+      effectiveMultiplier: effective,
+      status,
+      ...(note === undefined ? {} : { note }),
+      isFree: effective === 0 || status === 'limited_free',
+    }
+  }
+
+  const effective = Number.isFinite(info.billingEffectiveMultiplier)
+    ? info.billingEffectiveMultiplier
+    : base
+  const status = info.billingStatus || 'normal'
+  return {
+    multiplier: base,
+    effectiveMultiplier: effective,
+    status,
+    ...(info.billingStatusNote === undefined ? {} : { note: info.billingStatusNote }),
+    isFree: effective === 0 || status === 'limited_free',
+  }
+}
+
+/**
+ * Return `true` only when the catalog explicitly prices the model at 0x or `limited_free`.
+ * Missing multipliers never count as free.
+ */
+export function isFreeModel(info: XiaohuanxiongModelInfo, nowMs = Date.now()): boolean {
+  return effectiveBillingOf(info, nowMs).isFree
 }
 
 export function xiaohuanxiongDisplayName(info: XiaohuanxiongModelInfo): string {
@@ -530,6 +616,26 @@ function parseOneCatalogModel(raw: unknown): XiaohuanxiongModelInfo | undefined 
     typeof row['billing_status_note'] === 'string' && row['billing_status_note'].trim() !== ''
       ? row['billing_status_note'].trim()
       : undefined
+  const billingDiscounts: XiaohuanxiongBillingDiscount[] = []
+  if (Array.isArray(row['billing_discounts'])) {
+    for (const d of row['billing_discounts']) {
+      if (typeof d !== 'object' || d === null) continue
+      const item = d as Record<string, unknown>
+      const dName = typeof item['name'] === 'string' ? item['name'].trim() : ''
+      const dMult =
+        typeof item['multiplier'] === 'number' && Number.isFinite(item['multiplier'])
+          ? item['multiplier']
+          : undefined
+      if (dMult === undefined) continue
+      billingDiscounts.push({
+        name: dName,
+        multiplier: dMult,
+        ...(typeof item['start_at'] === 'string' ? { startAt: item['start_at'] } : {}),
+        ...(typeof item['end_at'] === 'string' ? { endAt: item['end_at'] } : {}),
+        active: item['active'] !== false,
+      })
+    }
+  }
 
   return {
     id: idRaw,
@@ -545,6 +651,7 @@ function parseOneCatalogModel(raw: unknown): XiaohuanxiongModelInfo | undefined 
     billingEffectiveMultiplier,
     billingStatus,
     ...(billingStatusNote === undefined ? {} : { billingStatusNote }),
+    ...(billingDiscounts.length === 0 ? {} : { billingDiscounts }),
   }
 }
 
@@ -640,7 +747,12 @@ export function selectActiveModels(
   return allModels.filter(m => m.visible || m.id === defaultId)
 }
 
-export function toWebModel(info: XiaohuanxiongModelInfo, enabled: boolean): XiaohuanxiongWebModel {
+export function toWebModel(
+  info: XiaohuanxiongModelInfo,
+  enabled: boolean,
+  imageInputOverride?: boolean,
+): XiaohuanxiongWebModel {
+  const imageInputEnabled = imageInputOverride !== undefined ? imageInputOverride : info.multimodal
   return {
     id: info.id,
     name: info.name,
@@ -650,6 +762,8 @@ export function toWebModel(info: XiaohuanxiongModelInfo, enabled: boolean): Xiao
     contextWindow: info.contextWindow,
     maxTokens: info.maxTokens,
     multimodal: info.multimodal,
+    imageInputEnabled,
+    ...(imageInputOverride === undefined ? {} : { imageInputOverride }),
     canDisableThinking: info.thinking.canDisable,
     defaultThinkingLevel: info.thinking.defaultLevel,
     thinkingLevels: info.thinking.levels,
@@ -657,6 +771,7 @@ export function toWebModel(info: XiaohuanxiongModelInfo, enabled: boolean): Xiao
     billingEffectiveMultiplier: info.billingEffectiveMultiplier,
     billingStatus: info.billingStatus,
     ...(info.billingStatusNote === undefined ? {} : { billingStatusNote: info.billingStatusNote }),
+    ...(info.billingDiscounts === undefined ? {} : { billingDiscounts: info.billingDiscounts }),
   }
 }
 

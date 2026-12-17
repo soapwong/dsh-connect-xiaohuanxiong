@@ -486,6 +486,7 @@ export class XiaohuanxiongUpstreamClient {
     credential: Pick<XiaohuanxiongCredential, 'accessToken' | 'officeIdentity'>,
     upstreamBody: Record<string, unknown>,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<UpstreamChatResponse> {
     let res: Response
     try {
@@ -493,6 +494,7 @@ export class XiaohuanxiongUpstreamClient {
         method: 'POST',
         headers: {
           ...buildUpstreamHeaders(credential),
+          ...(extraHeaders ?? {}),
           Accept: upstreamBody['stream'] === false ? 'application/json' : 'text/event-stream, application/json',
         },
         body: JSON.stringify(upstreamBody),

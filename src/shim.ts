@@ -9,16 +9,20 @@
  *   normalization, SenseNova XML pseudo-tool-call recovery, and exact error mapping)
  */
 
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
+import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
 import {
   isXiaohuanxiongAuthError,
   type XiaohuanxiongAuthManager,
 } from './auth.ts'
 import type { RaccoonThinkingLevel, XiaohuanxiongCatalog } from './catalog.ts'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
-import { redactSecrets } from './store.ts'
+import { outcomeOfFailure } from './probe.ts'
+import type { XiaohuanxiongAccountMode } from './status-paths.ts'
+import { redactSecrets, xiaohuanxiongAccountId, type XiaohuanxiongCredential } from './store.ts'
+import { recordXiaohuanxiongPoints, XIAOHUANXIONG_POINTS_HEADER } from './turn-credit-capture.ts'
 import {
   extractSenseNovaPseudoToolCalls,
   prepareXiaohuanxiongChatBody,
@@ -39,9 +43,17 @@ export interface XiaohuanxiongShim {
 }
 
 export interface XiaohuanxiongShimOptions {
-  auth: Pick<XiaohuanxiongAuthManager, 'acquireValidCredential'>
+  auth: Pick<XiaohuanxiongAuthManager, 'acquireValidCredential'> &
+    Partial<Pick<XiaohuanxiongAuthManager, 'ensureFreshCredential' | 'resolveRoutingCandidates'>>
   client: Pick<XiaohuanxiongUpstreamClient, 'chatCompletions'>
   catalog: XiaohuanxiongCatalog
+  poolStore?: XiaohuanxiongPoolStore
+  accountMode?: () => XiaohuanxiongAccountMode
+  activeAccountId?: () => string | undefined
+  poolExcludedAccountIds?: () => readonly string[]
+  poolCreditFloor?: () => number
+  showTurnPoints?: () => boolean
+  fetchSessionPoints?: (cred: XiaohuanxiongCredential, sessionId: string) => Promise<number | null>
   defaultThinkingLevel?: () => RaccoonThinkingLevel | undefined
   logger?: ShimLogger
 }
@@ -748,37 +760,133 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
         const recoverPseudoTools =
           prepared.hasTools || prepared.modelId.toLowerCase().includes('sensenova')
 
-        let credential = await options.auth.acquireValidCredential({
-          signal: abortController.signal,
-        })
+        const mode = options.accountMode?.() ?? 'manual'
+        const activeAccountId = options.activeAccountId?.()
+        const poolExcludedAccountIds = options.poolExcludedAccountIds?.()
+        const poolCreditFloor = options.poolCreditFloor?.()
+        const candidates = options.auth.resolveRoutingCandidates
+          ? await options.auth.resolveRoutingCandidates({
+              modelId: prepared.modelId,
+              accountMode: mode,
+              ...(activeAccountId === undefined ? {} : { activeAccountId }),
+              ...(poolExcludedAccountIds === undefined ? {} : { poolExcludedAccountIds }),
+              ...(poolCreditFloor === undefined ? {} : { poolCreditFloor }),
+              ...(options.poolStore === undefined ? {} : { poolStore: options.poolStore }),
+            })
+          : [await options.auth.acquireValidCredential({ signal: abortController.signal })]
 
-        let upstreamRes
-        try {
-          upstreamRes = await options.client.chatCompletions(
-            credential,
-            prepared.upstreamBody,
-            abortController.signal,
-          )
-        } catch (error: unknown) {
-          // Single automatic refresh + retry on upstream 401 / 200003 before any response bytes leave
-          if (error instanceof XiaohuanxiongUpstreamError && error.classified.kind === 'auth') {
+        const sessionId = `dsh-${randomUUID()}`
+        const turnId = `turn-${randomUUID()}`
+        const extraHeaders = {
+          'X-RACCOON-Session-ID': sessionId,
+          'X-RACCOON-Turn-ID': turnId,
+        }
+
+        const maxAttempts = mode === 'pool' ? Math.min(5, candidates.length) : 1
+        let credential = candidates[0]!
+        let upstreamRes: Awaited<ReturnType<XiaohuanxiongUpstreamClient['chatCompletions']>> | undefined
+        let lastError: unknown
+
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          const candidate = candidates[attempt]!
+          credential = options.auth.ensureFreshCredential
+            ? await options.auth.ensureFreshCredential(candidate, { signal: abortController.signal })
+            : candidate
+          const accountId = credential.accountId ?? xiaohuanxiongAccountId(credential)
+
+          try {
             try {
-              const refreshed = await options.auth.acquireValidCredential({
-                forceRefresh: true,
-                rejectedToken: credential.accessToken,
-                signal: abortController.signal,
-              })
-              credential = refreshed
               upstreamRes = await options.client.chatCompletions(
                 credential,
                 prepared.upstreamBody,
                 abortController.signal,
+                extraHeaders,
               )
-            } catch {
+            } catch (error: unknown) {
+              // Single automatic refresh + retry on upstream 401 / 200003 before failover
+              if (error instanceof XiaohuanxiongUpstreamError && error.classified.kind === 'auth') {
+                const refreshed = options.auth.ensureFreshCredential
+                  ? await options.auth.ensureFreshCredential(credential, {
+                      forceRefresh: true,
+                      rejectedToken: credential.accessToken,
+                      signal: abortController.signal,
+                    })
+                  : await options.auth.acquireValidCredential({
+                      forceRefresh: true,
+                      rejectedToken: credential.accessToken,
+                      signal: abortController.signal,
+                    })
+                credential = refreshed
+                upstreamRes = await options.client.chatCompletions(
+                  credential,
+                  prepared.upstreamBody,
+                  abortController.signal,
+                  extraHeaders,
+                )
+              } else {
+                throw error
+              }
+            }
+
+            if (options.poolStore) {
+              await options.poolStore.recordLastRouted(accountId).catch(() => undefined)
+            }
+            break
+          } catch (error: unknown) {
+            lastError = error
+            if (options.poolStore) {
+              const status =
+                error instanceof XiaohuanxiongUpstreamError ? error.classified.httpStatus : 401
+              const bizCode = error instanceof XiaohuanxiongUpstreamError ? error.bizCode : undefined
+              const code =
+                error instanceof XiaohuanxiongUpstreamError ? error.classified.openAiCode : undefined
+              const failed = outcomeOfFailure({
+                status,
+                bizCode,
+                code,
+                message: error instanceof Error ? error.message : String(error),
+              })
+              await options.poolStore
+                .recordProbe(accountId, {
+                  outcome: failed.outcome,
+                  atMs: Date.now(),
+                  source: 'live-request',
+                  modelId: prepared.modelId,
+                  ...(failed.retryAtMs === undefined ? {} : { retryAtMs: failed.retryAtMs }),
+                  message: failed.message,
+                })
+                .catch(() => undefined)
+            }
+            const retryableOnAnotherAccount =
+              mode === 'pool' &&
+              attempt + 1 < maxAttempts &&
+              (isXiaohuanxiongAuthError(error) ||
+                (error instanceof XiaohuanxiongUpstreamError &&
+                  (error.classified.kind === 'rate_limit' ||
+                    error.classified.kind === 'quota' ||
+                    error.classified.kind === 'auth' ||
+                    error.classified.kind === 'server')))
+            if (!retryableOnAnotherAccount) {
               throw error
             }
-          } else {
-            throw error
+          }
+        }
+
+        if (upstreamRes === undefined) {
+          throw lastError ?? new Error('No upstream response available')
+        }
+
+        const captureTurnPoints = async (): Promise<void> => {
+          const reqId = req.headers[XIAOHUANXIONG_POINTS_HEADER]
+          if (
+            reqId !== undefined &&
+            options.showTurnPoints?.() === true &&
+            options.fetchSessionPoints !== undefined
+          ) {
+            const pts = await options.fetchSessionPoints(credential, sessionId).catch(() => null)
+            if (pts !== null) {
+              recordXiaohuanxiongPoints(reqId, pts)
+            }
           }
         }
 
@@ -798,6 +906,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
           } else {
             writeJsonCompletionAsSse(upstreamRes.payload, res, prepared.modelId, recoverPseudoTools)
           }
+          await captureTurnPoints()
           if (!res.writableEnded) res.end()
           return
         }
@@ -833,6 +942,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
               }
             }
           }
+          await captureTurnPoints()
           writeJson(res, 200, payload)
           return
         }
@@ -842,6 +952,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
           prepared.modelId,
           recoverPseudoTools,
         )
+        await captureTurnPoints()
         writeJson(res, 200, collected)
       } catch (error: unknown) {
         if ((error as { name?: string } | null)?.name === 'AbortError' || res.headersSent) {

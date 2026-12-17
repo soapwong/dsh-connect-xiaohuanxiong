@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "dsh-connect-xiaohuanxiong",
-    "description": "通过本地回环兼容层将商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）模型接入 DeepSeek Harness（dsh），支持桌面端本机凭据自动识别与一键导入、浏览器回环 OAuth 登录、扫码登录、实时模型目录同步、思考档位映射、流式推理与工具调用。"
+    "description": "将商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）模型接入 DeepSeek Harness（dsh）：支持多账号池与自动故障转移、只读积分余额与输入框浮层、模型倍率/限时折扣标签与识图开关、小浣熊原生联网搜索与生图工具。"
   }
 }

@@ -8,12 +8,14 @@
  */
 
 import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { chmod, mkdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { resolveDshHome, withFileLock, writeFileAtomic } from './host-peers.ts'
 import type {
   XiaohuanxiongAuthSource,
+  XiaohuanxiongOrgInfo,
   XiaohuanxiongWebAccount,
   XiaohuanxiongWebDesktopCandidate,
 } from './status-paths.ts'
@@ -40,12 +42,22 @@ export interface JwtClaims {
   isIamToken: boolean
 }
 
+export type VaultCredentialOrigin =
+  | 'manual'
+  | 'qr'
+  | 'browser'
+  | 'desktop-import'
+  | 'desktop-auto'
+  | 'transfer-import'
+
 export interface XiaohuanxiongCredential {
+  accountId?: string
   accessToken: string
   refreshToken?: string
   officeIdentity: string
   orgName?: string
   orgRole?: string
+  orgs?: readonly XiaohuanxiongOrgInfo[]
   userId?: string
   userUuid?: string
   userName?: string
@@ -56,13 +68,86 @@ export interface XiaohuanxiongCredential {
   updatedAtMs: number
 }
 
-interface VaultDocument {
-  version: 1
+export interface StoredVaultAccount extends Omit<XiaohuanxiongCredential, 'source'> {
+  accountId: string
+  origin?: VaultCredentialOrigin
+}
+
+interface VaultDocumentV2 {
+  version: 2
+  activeAccountId?: string
   loggedOut?: boolean
-  credential?: Omit<XiaohuanxiongCredential, 'source'> & {
-    origin?: 'manual' | 'qr' | 'browser' | 'desktop-import' | 'desktop-auto'
-  }
+  accounts: Record<string, StoredVaultAccount>
   updatedAtMs: number
+}
+
+export interface XiaohuanxiongAccountIdentity {
+  accountId?: string | undefined
+  userId?: string | undefined
+  userUuid?: string | undefined
+  accessToken: string
+  officeIdentity?: string | undefined
+}
+
+function accountIdentityTokens(cred: XiaohuanxiongAccountIdentity): Set<string> {
+  const out = new Set<string>()
+  const add = (value: string | undefined): void => {
+    const trimmed = value?.trim()
+    if (trimmed) out.add(trimmed)
+  }
+  add(cred.userId)
+  add(cred.userUuid)
+  const claims = decodeJwtClaims(cred.accessToken)
+  add(claims.id)
+  add(claims.uid)
+  add(claims.sub)
+  return out
+}
+
+/**
+ * Determine whether two Xiaohuanxiong credentials represent the same user + workspace
+ * (`officeIdentity`), even when one is an unverified Desktop IAM JWT (`sub: pu-...`)
+ * and the other has been enriched via `/api/web/auth/v1/user_info` (`userId` / `userUuid`).
+ */
+export function isSameXiaohuanxiongAccount(
+  a: XiaohuanxiongAccountIdentity,
+  b: XiaohuanxiongAccountIdentity,
+): boolean {
+  const officeA = a.officeIdentity?.trim() || 'personal'
+  const officeB = b.officeIdentity?.trim() || 'personal'
+  if (officeA !== officeB) return false
+
+  const idA = a.accountId?.trim() || xiaohuanxiongAccountId(a)
+  const idB = b.accountId?.trim() || xiaohuanxiongAccountId(b)
+  if (idA === idB) return true
+
+  const tokA = a.accessToken.trim()
+  const tokB = b.accessToken.trim()
+  if (tokA !== '' && tokA === tokB) return true
+
+  const claimsA = accountIdentityTokens(a)
+  const claimsB = accountIdentityTokens(b)
+  for (const key of claimsA) {
+    if (claimsB.has(key)) return true
+  }
+  return false
+}
+
+/**
+ * Derive a stable account identifier `${userKey}:${officeIdentity}` so one user
+ * can hold separate personal and enterprise org entries in the same vault.
+ */
+export function xiaohuanxiongAccountId(cred: XiaohuanxiongAccountIdentity): string {
+  const office = cred.officeIdentity?.trim() || 'personal'
+  const claims = decodeJwtClaims(cred.accessToken)
+  const userKey =
+    cred.userId?.trim() ||
+    cred.userUuid?.trim() ||
+    claims.id ||
+    claims.uid ||
+    claims.sub ||
+    createHash('sha256').update(cred.accessToken.trim()).digest('hex').slice(0, 12)
+  return `${userKey}:${office}`
 }
 
 export interface DesktopAuthCandidate {
@@ -375,13 +460,16 @@ export function toWebAccount(
     }
   }
   const safeUserId = maskIdentifier(credential.userId)
+  const accountId = credential.accountId ?? xiaohuanxiongAccountId(credential)
   return {
     signedIn: true,
     source: credential.source,
+    accountId,
     ...(safeUserId === undefined ? {} : { userId: safeUserId }),
     ...(credential.userName === undefined ? {} : { userName: credential.userName }),
     officeIdentity: credential.officeIdentity || 'personal',
     ...(credential.orgName === undefined ? {} : { orgName: credential.orgName }),
+    ...(credential.orgs !== undefined && credential.orgs.length > 0 ? { orgs: credential.orgs } : {}),
     isIamToken: credential.isIamToken,
     ...(credential.expiresAtSec === undefined ? {} : { expiresAtMs: credential.expiresAtSec * 1000 }),
     hasRefreshToken: Boolean(credential.refreshToken),
@@ -452,72 +540,149 @@ export class XiaohuanxiongCredentialStore {
     }))
   }
 
-  private async readVaultDoc(): Promise<VaultDocument | undefined> {
+  private parseStoredAccount(
+    raw: unknown,
+    fallbackUpdatedAtMs: number,
+  ): StoredVaultAccount | undefined {
+    if (typeof raw !== 'object' || raw === null) return undefined
+    const c = raw as Record<string, unknown>
+    const accessToken = typeof c['accessToken'] === 'string' ? c['accessToken'].trim() : ''
+    if (accessToken === '') return undefined
+    const claims = decodeJwtClaims(accessToken)
+    const officeIdentity =
+      typeof c['officeIdentity'] === 'string' && c['officeIdentity'].trim() !== ''
+        ? c['officeIdentity'].trim()
+        : 'personal'
+    const userId =
+      typeof c['userId'] === 'string' && c['userId'].trim() !== ''
+        ? c['userId'].trim()
+        : claims.id ?? claims.uid ?? claims.sub
+    const userUuid =
+      typeof c['userUuid'] === 'string' && c['userUuid'].trim() !== '' ? c['userUuid'].trim() : undefined
+    const userName =
+      typeof c['userName'] === 'string' && c['userName'].trim() !== ''
+        ? c['userName'].trim()
+        : claims.name
+    const orgs: XiaohuanxiongOrgInfo[] = []
+    if (Array.isArray(c['orgs'])) {
+      for (const item of c['orgs']) {
+        if (typeof item !== 'object' || item === null) continue
+        const o = item as Record<string, unknown>
+        const orgCode = typeof o['orgCode'] === 'string' ? o['orgCode'].trim() : ''
+        const orgName = typeof o['orgName'] === 'string' ? o['orgName'].trim() : ''
+        if (orgCode === '') continue
+        orgs.push({
+          orgCode,
+          orgName: orgName || orgCode,
+          ...(typeof o['role'] === 'string' ? { role: o['role'] } : {}),
+        })
+      }
+    }
+    const origin =
+      c['origin'] === 'manual' ||
+      c['origin'] === 'qr' ||
+      c['origin'] === 'browser' ||
+      c['origin'] === 'desktop-import' ||
+      c['origin'] === 'desktop-auto' ||
+      c['origin'] === 'transfer-import'
+        ? c['origin']
+        : undefined
+    const accountId =
+      typeof c['accountId'] === 'string' && c['accountId'].trim() !== ''
+        ? c['accountId'].trim()
+        : xiaohuanxiongAccountId({
+            accessToken,
+            officeIdentity,
+            ...(userId === undefined ? {} : { userId }),
+            ...(userUuid === undefined ? {} : { userUuid }),
+          })
+    return {
+      accountId,
+      accessToken,
+      ...(typeof c['refreshToken'] === 'string' && c['refreshToken'].trim() !== ''
+        ? { refreshToken: c['refreshToken'].trim() }
+        : {}),
+      officeIdentity,
+      ...(typeof c['orgName'] === 'string' ? { orgName: c['orgName'] } : {}),
+      ...(typeof c['orgRole'] === 'string' ? { orgRole: c['orgRole'] } : {}),
+      ...(orgs.length > 0 ? { orgs } : {}),
+      ...(userId === undefined ? {} : { userId }),
+      ...(userUuid === undefined ? {} : { userUuid }),
+      ...(userName === undefined ? {} : { userName }),
+      isIamToken: typeof c['isIamToken'] === 'boolean' ? c['isIamToken'] : claims.isIamToken,
+      ...(typeof c['issuedAtSec'] === 'number'
+        ? { issuedAtSec: c['issuedAtSec'] }
+        : claims.iat !== undefined
+          ? { issuedAtSec: claims.iat }
+          : {}),
+      ...(typeof c['expiresAtSec'] === 'number'
+        ? { expiresAtSec: c['expiresAtSec'] }
+        : claims.exp !== undefined
+          ? { expiresAtSec: claims.exp }
+          : {}),
+      updatedAtMs: typeof c['updatedAtMs'] === 'number' ? c['updatedAtMs'] : fallbackUpdatedAtMs,
+      ...(origin === undefined ? {} : { origin }),
+    }
+  }
+
+  private async readVaultDoc(): Promise<VaultDocumentV2 | undefined> {
     try {
       const raw = await readFile(this.vaultFile(), 'utf8')
       const parsed = JSON.parse(raw) as Record<string, unknown>
-      if (typeof parsed !== 'object' || parsed === null || parsed['version'] !== 1) return undefined
+      if (typeof parsed !== 'object' || parsed === null) return undefined
       const loggedOut = parsed['loggedOut'] === true
       const updatedAtMs = typeof parsed['updatedAtMs'] === 'number' ? parsed['updatedAtMs'] : 0
-      const credObj = parsed['credential']
-      if (typeof credObj !== 'object' || credObj === null) {
-        return { version: 1, loggedOut, updatedAtMs }
+
+      if (parsed['version'] === 1) {
+        const accounts: Record<string, StoredVaultAccount> = {}
+        const migrated = this.parseStoredAccount(parsed['credential'], updatedAtMs)
+        let activeAccountId: string | undefined
+        if (migrated !== undefined) {
+          accounts[migrated.accountId] = migrated
+          activeAccountId = migrated.accountId
+        }
+        return {
+          version: 2,
+          ...(activeAccountId === undefined ? {} : { activeAccountId }),
+          loggedOut,
+          accounts,
+          updatedAtMs,
+        }
       }
-      const c = credObj as Record<string, unknown>
-      const accessToken = typeof c['accessToken'] === 'string' ? c['accessToken'].trim() : ''
-      if (accessToken === '') {
-        return { version: 1, loggedOut, updatedAtMs }
+
+      if (parsed['version'] !== 2) return undefined
+      const accounts: Record<string, StoredVaultAccount> = {}
+      const rawAccounts = parsed['accounts']
+      if (typeof rawAccounts === 'object' && rawAccounts !== null && !Array.isArray(rawAccounts)) {
+        for (const [key, entry] of Object.entries(rawAccounts as Record<string, unknown>)) {
+          const parsedEntry = this.parseStoredAccount(entry, updatedAtMs)
+          if (parsedEntry !== undefined) {
+            accounts[parsedEntry.accountId || key] = parsedEntry
+          }
+        }
       }
-      const claims = decodeJwtClaims(accessToken)
+      const rawActive =
+        typeof parsed['activeAccountId'] === 'string' && parsed['activeAccountId'].trim() !== ''
+          ? parsed['activeAccountId'].trim()
+          : undefined
+      const activeAccountId =
+        rawActive !== undefined && accounts[rawActive] !== undefined
+          ? rawActive
+          : Object.keys(accounts)[0]
+
       return {
-        version: 1,
+        version: 2,
+        ...(activeAccountId === undefined ? {} : { activeAccountId }),
         loggedOut,
+        accounts,
         updatedAtMs,
-        credential: {
-          accessToken,
-          ...(typeof c['refreshToken'] === 'string' && c['refreshToken'].trim() !== ''
-            ? { refreshToken: c['refreshToken'].trim() }
-            : {}),
-          officeIdentity:
-            typeof c['officeIdentity'] === 'string' && c['officeIdentity'].trim() !== ''
-              ? c['officeIdentity'].trim()
-              : 'personal',
-          ...(typeof c['orgName'] === 'string' ? { orgName: c['orgName'] } : {}),
-          ...(typeof c['orgRole'] === 'string' ? { orgRole: c['orgRole'] } : {}),
-          ...(typeof c['userId'] === 'string'
-            ? { userId: c['userId'] }
-            : claims.id !== undefined
-              ? { userId: claims.id }
-              : {}),
-          ...(typeof c['userUuid'] === 'string' ? { userUuid: c['userUuid'] } : {}),
-          ...(typeof c['userName'] === 'string' ? { userName: c['userName'] } : {}),
-          isIamToken: typeof c['isIamToken'] === 'boolean' ? c['isIamToken'] : claims.isIamToken,
-          ...(typeof c['issuedAtSec'] === 'number'
-            ? { issuedAtSec: c['issuedAtSec'] }
-            : claims.iat !== undefined
-              ? { issuedAtSec: claims.iat }
-              : {}),
-          ...(typeof c['expiresAtSec'] === 'number'
-            ? { expiresAtSec: c['expiresAtSec'] }
-            : claims.exp !== undefined
-              ? { expiresAtSec: claims.exp }
-              : {}),
-          updatedAtMs: typeof c['updatedAtMs'] === 'number' ? c['updatedAtMs'] : updatedAtMs,
-          ...(c['origin'] === 'manual' ||
-          c['origin'] === 'qr' ||
-          c['origin'] === 'browser' ||
-          c['origin'] === 'desktop-import' ||
-          c['origin'] === 'desktop-auto'
-            ? { origin: c['origin'] }
-            : {}),
-        },
       }
     } catch {
       return undefined
     }
   }
 
-  private async writeVaultDoc(doc: VaultDocument): Promise<void> {
+  private async writeVaultDoc(doc: VaultDocumentV2): Promise<void> {
     const file = this.vaultFile()
     const dir = dirname(file)
     await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -537,6 +702,159 @@ export class XiaohuanxiongCredentialStore {
     })
   }
 
+  private toCredential(stored: StoredVaultAccount): XiaohuanxiongCredential {
+    const { origin: _origin, ...rest } = stored
+    return {
+      ...rest,
+      source: 'vault',
+    }
+  }
+
+  /**
+   * Upsert one account into Vault v2 without overwriting other stored accounts.
+   */
+  async upsertAccount(
+    input: {
+      accessToken: string
+      refreshToken?: string | undefined
+      officeIdentity?: string | undefined
+      orgName?: string | undefined
+      orgRole?: string | undefined
+      orgs?: readonly XiaohuanxiongOrgInfo[] | undefined
+      userId?: string | undefined
+      userUuid?: string | undefined
+      userName?: string | undefined
+      issuedAtSec?: number | undefined
+      expiresAtSec?: number | undefined
+    },
+    options: {
+      origin?: VaultCredentialOrigin
+      setActive?: boolean
+    } = {},
+  ): Promise<XiaohuanxiongCredential> {
+    const accessToken = input.accessToken.trim()
+    if (accessToken === '') throw new Error('accessToken must not be empty')
+    const claims = decodeJwtClaims(accessToken)
+    const nowMs = Date.now()
+    const officeIdentity = input.officeIdentity?.trim() || 'personal'
+    const refreshToken = input.refreshToken?.trim() || undefined
+    const existing = await this.readVaultDoc()
+    const accounts: Record<string, StoredVaultAccount> = { ...(existing?.accounts ?? {}) }
+
+    const incomingIdentity: XiaohuanxiongAccountIdentity = {
+      accessToken,
+      officeIdentity,
+      ...(input.userId === undefined ? {} : { userId: input.userId }),
+      ...(input.userUuid === undefined ? {} : { userUuid: input.userUuid }),
+    }
+    const matchedEntries = Object.entries(accounts).filter(([, entry]) =>
+      isSameXiaohuanxiongAccount(entry, incomingIdentity),
+    )
+    // Prefer an existing verified record (whose userId is richer than the raw IAM `sub`)
+    const prevEntry =
+      matchedEntries.find(
+        ([, entry]) => entry.userId !== undefined && entry.userId !== claims.sub,
+      ) ?? matchedEntries[0]
+    const prev = prevEntry?.[1]
+
+    const trimmedInputUserId = input.userId?.trim() || undefined
+    const incomingIsFallbackSub =
+      trimmedInputUserId === undefined ||
+      (claims.sub !== undefined && trimmedInputUserId === claims.sub)
+    const userId = !incomingIsFallbackSub
+      ? trimmedInputUserId
+      : prev?.userId !== undefined && prev.userId !== claims.sub
+        ? prev.userId
+        : trimmedInputUserId ?? claims.id ?? claims.uid ?? claims.sub
+    const userUuid = input.userUuid?.trim() || prev?.userUuid
+    const userName = input.userName ?? claims.name
+
+    const accountId = xiaohuanxiongAccountId({
+      accessToken,
+      officeIdentity,
+      ...(userId === undefined ? {} : { userId }),
+      ...(userUuid === undefined ? {} : { userUuid }),
+    })
+
+    // Collapse any stale pre-`user_info` alias keys (e.g. `pu-...:personal`) into `accountId`
+    let migratedActiveFromStale = false
+    for (const [matchedKey] of matchedEntries) {
+      if (matchedKey !== accountId) {
+        if (existing?.activeAccountId === matchedKey) {
+          migratedActiveFromStale = true
+        }
+        delete accounts[matchedKey]
+      }
+    }
+
+    const orgs =
+      input.orgs !== undefined && input.orgs.length > 0
+        ? [...input.orgs]
+        : prev?.orgs !== undefined
+          ? [...prev.orgs]
+          : undefined
+
+    const stored: StoredVaultAccount = {
+      accountId,
+      accessToken,
+      ...(refreshToken !== undefined
+        ? { refreshToken }
+        : prev?.refreshToken !== undefined
+          ? { refreshToken: prev.refreshToken }
+          : {}),
+      officeIdentity,
+      ...(input.orgName !== undefined
+        ? { orgName: input.orgName }
+        : prev?.orgName !== undefined
+          ? { orgName: prev.orgName }
+          : {}),
+      ...(input.orgRole !== undefined
+        ? { orgRole: input.orgRole }
+        : prev?.orgRole !== undefined
+          ? { orgRole: prev.orgRole }
+          : {}),
+      ...(orgs !== undefined && orgs.length > 0 ? { orgs } : {}),
+      ...(userId === undefined ? {} : { userId }),
+      ...(userUuid === undefined ? {} : { userUuid }),
+      ...(userName !== undefined
+        ? { userName }
+        : prev?.userName !== undefined
+          ? { userName: prev.userName }
+          : {}),
+      isIamToken: claims.isIamToken,
+      ...(input.issuedAtSec !== undefined
+        ? { issuedAtSec: input.issuedAtSec }
+        : claims.iat !== undefined
+          ? { issuedAtSec: claims.iat }
+          : {}),
+      ...(input.expiresAtSec !== undefined
+        ? { expiresAtSec: input.expiresAtSec }
+        : claims.exp !== undefined
+          ? { expiresAtSec: claims.exp }
+          : {}),
+      updatedAtMs: nowMs,
+      origin: options.origin ?? prev?.origin ?? 'manual',
+    }
+
+    accounts[accountId] = stored
+    const shouldActivate =
+      options.setActive !== false ||
+      migratedActiveFromStale ||
+      existing?.activeAccountId === undefined ||
+      accounts[existing.activeAccountId] === undefined
+    const activeAccountId = shouldActivate ? accountId : existing.activeAccountId
+
+    await this.writeVaultDoc({
+      version: 2,
+      ...(activeAccountId === undefined ? {} : { activeAccountId }),
+      loggedOut: false,
+      accounts,
+      updatedAtMs: nowMs,
+    })
+
+    return this.toCredential(stored)
+  }
+
   async saveCredential(
     input: {
       accessToken: string
@@ -544,47 +862,153 @@ export class XiaohuanxiongCredentialStore {
       officeIdentity?: string | undefined
       orgName?: string | undefined
       orgRole?: string | undefined
+      orgs?: readonly XiaohuanxiongOrgInfo[] | undefined
       userId?: string | undefined
       userUuid?: string | undefined
       userName?: string | undefined
     },
-    origin: 'manual' | 'qr' | 'browser' | 'desktop-import' | 'desktop-auto' = 'manual',
+    origin: VaultCredentialOrigin = 'manual',
   ): Promise<XiaohuanxiongCredential> {
-    const accessToken = input.accessToken.trim()
-    if (accessToken === '') throw new Error('accessToken must not be empty')
-    const claims = decodeJwtClaims(accessToken)
-    const nowMs = Date.now()
-    const officeIdentity = input.officeIdentity?.trim() || 'personal'
-    const userId = input.userId ?? claims.id ?? claims.uid ?? claims.sub
-    const userName = input.userName ?? claims.name
-    const refreshToken = input.refreshToken?.trim() || undefined
+    return this.upsertAccount(input, { origin, setActive: true })
+  }
 
-    const stored: NonNullable<VaultDocument['credential']> = {
-      accessToken,
-      ...(refreshToken === undefined ? {} : { refreshToken }),
-      officeIdentity,
-      ...(input.orgName === undefined ? {} : { orgName: input.orgName }),
-      ...(input.orgRole === undefined ? {} : { orgRole: input.orgRole }),
-      ...(userId === undefined ? {} : { userId }),
-      ...(input.userUuid === undefined ? {} : { userUuid: input.userUuid }),
-      ...(userName === undefined ? {} : { userName }),
-      isIamToken: claims.isIamToken,
-      ...(claims.iat === undefined ? {} : { issuedAtSec: claims.iat }),
-      ...(claims.exp === undefined ? {} : { expiresAtSec: claims.exp }),
-      updatedAtMs: nowMs,
-      origin,
+  async listAccounts(options: { includeDesktop?: boolean } = {}): Promise<{
+    activeAccountId?: string
+    loggedOut: boolean
+    accounts: XiaohuanxiongCredential[]
+  }> {
+    const doc = await this.readVaultDoc()
+    const loggedOut = doc?.loggedOut === true
+    const byId = new Map<string, XiaohuanxiongCredential>()
+
+    if (doc !== undefined) {
+      for (const stored of Object.values(doc.accounts)) {
+        byId.set(stored.accountId, this.toCredential(stored))
+      }
     }
 
+    if (options.includeDesktop !== false && !loggedOut && this.autoImportEnabled()) {
+      const desktop = (await this.inspectDesktopCandidates()).find(c => c.credential !== undefined)
+      if (desktop?.credential !== undefined) {
+        const dCred = desktop.credential
+        const dId = xiaohuanxiongAccountId(dCred)
+        const matched = [...byId.entries()].find(([, cred]) =>
+          isSameXiaohuanxiongAccount(cred, dCred),
+        )
+        if (matched === undefined) {
+          byId.set(dId, { ...dCred, accountId: dId })
+        } else {
+          const [existingKey, existing] = matched
+          if (
+            !isCredentialExpired(dCred) &&
+            (isCredentialExpired(existing) ||
+              (dCred.issuedAtSec ?? 0) > (existing.issuedAtSec ?? 0))
+          ) {
+            byId.set(existingKey, {
+              ...existing,
+              accessToken: dCred.accessToken,
+              ...(dCred.refreshToken !== undefined ? { refreshToken: dCred.refreshToken } : {}),
+              ...(dCred.issuedAtSec !== undefined ? { issuedAtSec: dCred.issuedAtSec } : {}),
+              ...(dCred.expiresAtSec !== undefined ? { expiresAtSec: dCred.expiresAtSec } : {}),
+              updatedAtMs: dCred.updatedAtMs,
+            })
+          }
+        }
+      }
+    }
+
+    const accounts = [...byId.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    const activeAccountId =
+      doc?.activeAccountId !== undefined && byId.has(doc.activeAccountId)
+        ? doc.activeAccountId
+        : accounts[0] !== undefined
+          ? xiaohuanxiongAccountId(accounts[0])
+          : undefined
+
+    return {
+      ...(activeAccountId === undefined ? {} : { activeAccountId }),
+      loggedOut,
+      accounts,
+    }
+  }
+
+  async getAccount(accountId: string): Promise<XiaohuanxiongCredential | undefined> {
+    const listed = await this.listAccounts()
+    return listed.accounts.find(a => (a.accountId ?? xiaohuanxiongAccountId(a)) === accountId)
+  }
+
+  async selectAccount(accountId: string): Promise<XiaohuanxiongCredential> {
+    const listed = await this.listAccounts()
+    const target = listed.accounts.find(a => (a.accountId ?? xiaohuanxiongAccountId(a)) === accountId)
+    if (target === undefined) {
+      throw new Error(`Account ${accountId} not found in vault`)
+    }
+    return this.upsertAccount(target, {
+      origin: target.source === 'desktop' ? 'desktop-auto' : 'manual',
+      setActive: true,
+    })
+  }
+
+  /**
+   * Switch or add an enterprise org workspace for an existing account without losing its personal entry.
+   */
+  async switchAccountOrg(
+    accountId: string,
+    officeIdentity: string,
+    orgName?: string,
+  ): Promise<XiaohuanxiongCredential> {
+    const target = await this.getAccount(accountId)
+    if (target === undefined) {
+      throw new Error(`Account ${accountId} not found in vault`)
+    }
+    const nextOffice = officeIdentity.trim() || 'personal'
+    const matchedOrg = target.orgs?.find(o => o.orgCode === nextOffice)
+    return this.upsertAccount(
+      {
+        accessToken: target.accessToken,
+        refreshToken: target.refreshToken,
+        officeIdentity: nextOffice,
+        orgName: nextOffice === 'personal' ? undefined : orgName ?? matchedOrg?.orgName ?? nextOffice,
+        orgRole: matchedOrg?.role,
+        orgs: target.orgs,
+        userId: target.userId,
+        userUuid: target.userUuid,
+        userName: target.userName,
+        issuedAtSec: target.issuedAtSec,
+        expiresAtSec: target.expiresAtSec,
+      },
+      { origin: 'manual', setActive: true },
+    )
+  }
+
+  async removeAccount(accountId: string): Promise<{ remaining: number; activeAccountId?: string }> {
+    const doc = await this.readVaultDoc()
+    if (doc === undefined || doc.accounts[accountId] === undefined) {
+      const count = doc ? Object.keys(doc.accounts).length : 0
+      return {
+        remaining: count,
+        ...(doc?.activeAccountId === undefined ? {} : { activeAccountId: doc.activeAccountId }),
+      }
+    }
+    const nextAccounts = { ...doc.accounts }
+    delete nextAccounts[accountId]
+    const remainingIds = Object.keys(nextAccounts)
+    const nextActive =
+      doc.activeAccountId !== undefined && nextAccounts[doc.activeAccountId] !== undefined
+        ? doc.activeAccountId
+        : remainingIds[0]
+
     await this.writeVaultDoc({
-      version: 1,
-      loggedOut: false,
-      credential: stored,
-      updatedAtMs: nowMs,
+      version: 2,
+      ...(nextActive === undefined ? {} : { activeAccountId: nextActive }),
+      loggedOut: remainingIds.length === 0 ? true : false,
+      accounts: nextAccounts,
+      updatedAtMs: Date.now(),
     })
 
     return {
-      ...stored,
-      source: 'vault',
+      remaining: remainingIds.length,
+      ...(nextActive === undefined ? {} : { activeAccountId: nextActive }),
     }
   }
 
@@ -600,7 +1024,7 @@ export class XiaohuanxiongCredentialStore {
         'No signed-in SenseTime Xiaohuanxiong Desktop auth.json was found on this machine.',
       )
     }
-    const saved = await this.saveCredential(
+    const saved = await this.upsertAccount(
       {
         accessToken: hit.credential.accessToken,
         refreshToken: hit.credential.refreshToken,
@@ -610,76 +1034,121 @@ export class XiaohuanxiongCredentialStore {
         userId: hit.credential.userId,
         userName: hit.credential.userName,
       },
-      'desktop-import',
+      { origin: 'desktop-import', setActive: true },
     )
     return { credential: saved, label: hit.label, path: hit.path }
   }
 
   /**
-   * Remove the plugin-owned vault credential and mark `loggedOut: true` so silent
+   * Remove all plugin-owned vault credentials and mark `loggedOut: true` so silent
    * desktop auto-import stays suppressed until the user signs in or clicks Import.
    * Never touches the Desktop app's own `auth.json`.
    */
   async logout(): Promise<void> {
     await this.writeVaultDoc({
-      version: 1,
+      version: 2,
       loggedOut: true,
+      accounts: {},
       updatedAtMs: Date.now(),
     })
   }
 
   /**
-   * Resolve the active credential:
-   * 1. Vault credential (unless expired AND desktop `auth.json` has a newer token).
+   * Resolve the active (or explicitly requested) credential:
+   * 1. Vault active account (or `options.accountId`), refreshing from desktop `auth.json` if expired & non-refreshable.
    * 2. Silent read & import from local SenseTime Xiaohuanxiong Desktop `auth.json`
    *    when vault has no saved credential yet (unless `loggedOut: true` or `autoImportDesktop === false`).
-   * 3. Environment variable fallback (`BOX_AGENT_AUTH_TOKEN`, `OFFICEV3_AUTH_TOKEN`,
-   *    `RACCOON_ACCESS_TOKEN`, `RACCOON_TOKEN`), unless `loggedOut: true`.
+   * 3. Environment variable fallback, unless `loggedOut: true`.
    */
-  async resolve(options: { persistSilentImport?: boolean } = {}): Promise<XiaohuanxiongCredential | undefined> {
+  async resolve(
+    options: { persistSilentImport?: boolean; accountId?: string } = {},
+  ): Promise<XiaohuanxiongCredential | undefined> {
     const vault = await this.readVaultDoc()
     if (vault?.loggedOut === true) {
       return undefined
     }
 
-    if (vault?.credential !== undefined) {
-      const vaultCred: XiaohuanxiongCredential = {
-        ...vault.credential,
-        source: 'vault',
-      }
-      // If a desktop-sourced vault token expired and auto-import is on, check if Desktop has a fresher token
-      if (
-        isCredentialExpired(vaultCred) &&
-        !vaultCred.refreshToken &&
-        this.autoImportEnabled()
-      ) {
-        const desktop = (await this.inspectDesktopCandidates()).find(
-          c => c.credential !== undefined && !isCredentialExpired(c.credential),
-        )
-        if (desktop?.credential !== undefined) {
-          if (options.persistSilentImport !== false) {
-            return this.saveCredential(desktop.credential, 'desktop-auto')
+    const vaultKeys = vault ? Object.keys(vault.accounts) : []
+    if (vault !== undefined && vaultKeys.length > 0) {
+      const targetKey =
+        options.accountId && vault.accounts[options.accountId] !== undefined
+          ? options.accountId
+          : vault.activeAccountId && vault.accounts[vault.activeAccountId] !== undefined
+            ? vault.activeAccountId
+            : vaultKeys[0]!
+      const target = vault.accounts[targetKey]
+      if (target !== undefined) {
+        const vaultCred = this.toCredential(target)
+        if (
+          isCredentialExpired(vaultCred) &&
+          !vaultCred.refreshToken &&
+          this.autoImportEnabled()
+        ) {
+          const desktop = (await this.inspectDesktopCandidates()).find(
+            c =>
+              c.credential !== undefined &&
+              !isCredentialExpired(c.credential) &&
+              isSameXiaohuanxiongAccount(c.credential, vaultCred),
+          )
+          if (desktop?.credential !== undefined) {
+            const dCred = desktop.credential
+            if (options.persistSilentImport !== false) {
+              return this.upsertAccount(
+                {
+                  accessToken: dCred.accessToken,
+                  refreshToken: dCred.refreshToken,
+                  officeIdentity: vaultCred.officeIdentity,
+                  orgName: vaultCred.orgName ?? dCred.orgName,
+                  orgRole: vaultCred.orgRole ?? dCred.orgRole,
+                  orgs: vaultCred.orgs,
+                  userId: vaultCred.userId,
+                  userUuid: vaultCred.userUuid,
+                  userName: vaultCred.userName ?? dCred.userName,
+                  issuedAtSec: dCred.issuedAtSec,
+                  expiresAtSec: dCred.expiresAtSec,
+                },
+                {
+                  origin: 'desktop-auto',
+                  setActive: vaultCred.accountId === vault.activeAccountId,
+                },
+              )
+            }
+            return {
+              ...vaultCred,
+              accessToken: dCred.accessToken,
+              ...(dCred.refreshToken !== undefined ? { refreshToken: dCred.refreshToken } : {}),
+              ...(dCred.issuedAtSec !== undefined ? { issuedAtSec: dCred.issuedAtSec } : {}),
+              ...(dCred.expiresAtSec !== undefined ? { expiresAtSec: dCred.expiresAtSec } : {}),
+              updatedAtMs: dCred.updatedAtMs,
+              accountId: vaultCred.accountId ?? xiaohuanxiongAccountId(vaultCred),
+            }
           }
-          return desktop.credential
         }
+        return vaultCred
       }
-      return vaultCred
     }
 
     // No saved credential in vault yet -> silent desktop read/import if enabled
     if (this.autoImportEnabled()) {
       const desktop = (await this.inspectDesktopCandidates()).find(c => c.credential !== undefined)
       if (desktop?.credential !== undefined) {
+        const accountId = xiaohuanxiongAccountId(desktop.credential)
         if (options.persistSilentImport === true) {
-          await this.saveCredential(desktop.credential, 'desktop-auto')
+          await this.upsertAccount(desktop.credential, { origin: 'desktop-auto', setActive: true })
         }
-        return desktop.credential
+        return { ...desktop.credential, accountId }
       }
     }
 
     // Environment fallback
     const envHit = resolveEnvCredential(this.options.env ?? process.env)
-    return envHit?.credential
+    if (envHit !== undefined) {
+      return {
+        ...envHit.credential,
+        accountId: xiaohuanxiongAccountId(envHit.credential),
+      }
+    }
+    return undefined
   }
 
   async isExplicitlyLoggedOut(): Promise<boolean> {

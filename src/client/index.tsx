@@ -4,6 +4,12 @@
  * - Binds `configForms.whileServed(XIAOHUANXIONG_SETTINGS_NAMESPACE_CANDIDATES, ...)`
  *   when present and falls back cleanly to read-only status rendering
  * - Registers Settings panel tab (`settings.section`) and navigation glyph (`settings.section.icon`)
+ * - Registers model-picker label (`conversation.input.model.label`) via hybrid
+ *   `keyed`/`single` seat detection (`XIAOHUANXIONG_MODEL_LABEL_PRIORITY = -109`)
+ * - Registers composer points gate on `conversation.input.right` (`composer`) and
+ *   `conversation.composer.dock` (`stats`)
+ * - Registers per-turn points footer on `conversation.chat.assistant-actions`
+ * - Deliberately never claims/replaces `shell.quota-notice`
  * - Entire `apply(ctx)` body is wrapped in `try/catch` so UI slot changes never affect host LLM calls
  */
 
@@ -19,13 +25,21 @@ import {
   XIAOHUANXIONG_SETTINGS_SECTION_ID,
   XIAOHUANXIONG_SETTINGS_SECTION_ORDER,
 } from '../status-paths.ts'
+import { ComposerPointsGate, type ComposerPointsGateProps } from './ComposerPointsGate.tsx'
 import { PluginIcon } from './icon.ts'
 import { en, zh, type XiaohuanxiongSettingsKey } from './locales.ts'
+import { declaredSlotKind, modelLabelSeats, registerModelLabelSeats } from './model-label-seat.ts'
+import type { SettingsScopeLike } from './settings-scope.ts'
 import {
   XiaohuanxiongCard,
-  type SettingsScopeLike,
   type XiaohuanxiongCardInjected,
 } from './XiaohuanxiongCard.tsx'
+import {
+  XIAOHUANXIONG_MODEL_LABEL_PRIORITY,
+  XIAOHUANXIONG_PROVIDER_IDS,
+  XiaohuanxiongModelLabel,
+} from './XiaohuanxiongModelLabel.tsx'
+import { XiaohuanxiongTurnPoints } from './XiaohuanxiongTurnPoints.tsx'
 
 export type XiaohuanxiongClientContext = Context & {
   slots: Context['slots']
@@ -171,12 +185,178 @@ export function apply(ctx: XiaohuanxiongClientContext): void {
       }
     }
 
+    const registerModelLabel = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('conversation.input.model.label' as never, () => {
+          const kind = declaredSlotKind(ctx.slots, 'conversation.input.model.label')
+          const seats = modelLabelSeats({
+            name: 'conversation.input.model.label',
+            kind,
+            providerIds: XIAOHUANXIONG_PROVIDER_IDS,
+            priority: XIAOHUANXIONG_MODEL_LABEL_PRIORITY,
+          })
+          if (seats.length === 0) return () => {}
+          const registry = ctx.slots as unknown as {
+            register(
+              options: { name: string; priority: number; key?: string },
+              component: unknown,
+            ): () => void
+          }
+          try {
+            return registerModelLabelSeats(seats, seat =>
+              registry.register(seat, XiaohuanxiongModelLabel),
+            )
+          } catch (error: unknown) {
+            console.error(
+              '[dsh-connect-xiaohuanxiong] model label slot failed to register (host provider unaffected):',
+              error,
+            )
+            return () => {}
+          }
+        })
+      } catch (error: unknown) {
+        console.error(
+          '[dsh-connect-xiaohuanxiong] model label slot injection failed (host provider unaffected):',
+          error,
+        )
+        return undefined
+      }
+    }
+
+    const registerComposerPoints = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('conversation.input.right' as never, () =>
+          (
+            ctx.slots as unknown as {
+              register(
+                options: {
+                  name: string
+                  id: string
+                  order: number
+                  locale: string
+                  inject: () => ComposerPointsGateProps
+                },
+                component: unknown,
+              ): () => void
+            }
+          ).register(
+            {
+              name: 'conversation.input.right',
+              id: 'dsh-connect-xiaohuanxiong-composer-points',
+              order: 5,
+              locale: namespace,
+              inject: () => ({
+                t,
+                position: 'composer' as const,
+                ...(settingsScope === undefined ? {} : { settingsScope }),
+              }),
+            },
+            ComposerPointsGate,
+          ),
+        )
+      } catch (error: unknown) {
+        console.error(
+          '[dsh-connect-xiaohuanxiong] composer points slot failed to register (host provider unaffected):',
+          error,
+        )
+        return undefined
+      }
+    }
+
+    const registerStatsPoints = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('conversation.composer.dock' as never, () =>
+          (
+            ctx.slots as unknown as {
+              register(
+                options: {
+                  name: string
+                  id: string
+                  order: number
+                  locale: string
+                  inject: () => ComposerPointsGateProps
+                },
+                component: unknown,
+              ): () => void
+            }
+          ).register(
+            {
+              name: 'conversation.composer.dock',
+              id: 'dsh-connect-xiaohuanxiong-stats-points',
+              order: 12,
+              locale: namespace,
+              inject: () => ({
+                t,
+                position: 'stats' as const,
+                ...(settingsScope === undefined ? {} : { settingsScope }),
+              }),
+            },
+            ComposerPointsGate,
+          ),
+        )
+      } catch (error: unknown) {
+        console.error(
+          '[dsh-connect-xiaohuanxiong] composer dock points slot failed to register (host provider unaffected):',
+          error,
+        )
+        return undefined
+      }
+    }
+
+    const registerTurnPoints = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('conversation.chat.assistant-actions' as never, () =>
+          (
+            ctx.slots as unknown as {
+              register(
+                options: {
+                  name: string
+                  id: string
+                  order: number
+                  locale: string
+                  inject: () => {
+                    t: XiaohuanxiongCardInjected['t']
+                    settingsScope?: SettingsScopeLike
+                  }
+                },
+                component: unknown,
+              ): () => void
+            }
+          ).register(
+            {
+              name: 'conversation.chat.assistant-actions',
+              id: 'dsh-connect-xiaohuanxiong-turn-points',
+              order: 36,
+              locale: namespace,
+              inject: () => ({
+                t,
+                ...(settingsScope === undefined ? {} : { settingsScope }),
+              }),
+            },
+            XiaohuanxiongTurnPoints,
+          ),
+        )
+      } catch (error: unknown) {
+        console.error(
+          '[dsh-connect-xiaohuanxiong] turn points slot failed to register (host provider unaffected):',
+          error,
+        )
+        return undefined
+      }
+    }
+
     const rebindSlots = (): void => {
       clearLiveDisposers()
-      const sectionDisposer = registerSettingsSection()
-      if (typeof sectionDisposer === 'function') {
-        liveDisposers.push(sectionDisposer)
-      }
+      const candidates = [
+        registerSettingsSection(),
+        registerModelLabel(),
+        registerComposerPoints(),
+        registerStatsPoints(),
+        registerTurnPoints(),
+      ]
+      liveDisposers = candidates.filter(
+        (disposer): disposer is () => void => typeof disposer === 'function',
+      )
     }
 
     ctx.effect(() => () => clearLiveDisposers(), 'dsh-connect-xiaohuanxiong: dispose slots')

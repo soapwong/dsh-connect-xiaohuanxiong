@@ -25,6 +25,10 @@ export const XIAOHUANXIONG_LOGIN_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/login`
 export const XIAOHUANXIONG_LOGOUT_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/logout`
 export const XIAOHUANXIONG_MODELS_REFRESH_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/models/refresh`
 export const XIAOHUANXIONG_PROBE_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/probe`
+export const XIAOHUANXIONG_ACCOUNTS_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/accounts`
+export const XIAOHUANXIONG_POOL_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/pool`
+export const XIAOHUANXIONG_TRANSFER_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/transfer`
+export const XIAOHUANXIONG_POINTS_PATH = `${XIAOHUANXIONG_ROUTE_PREFIX}/points`
 
 export const LOGIN_POLL_INTERVAL_MS = 2_000
 
@@ -40,14 +44,27 @@ export type XiaohuanxiongLoginAction =
   | 'browser-poll'
   | 'token'
 
+export type XiaohuanxiongAccountsAction = 'select' | 'remove' | 'switch-org' | 'refresh-points'
+export type XiaohuanxiongPoolAction = 'test-all' | 'reset-probes' | 'probe-one'
+export type XiaohuanxiongTransferAction = 'export' | 'preview' | 'import'
+
+export function withRouteAction(basePath: string, action: string): string {
+  return `${basePath}?action=${encodeURIComponent(action)}`
+}
+
+export function routeActionOf(url: string): string | undefined {
+  const idx = url.indexOf('?')
+  if (idx === -1) return undefined
+  const raw = new URLSearchParams(url.slice(idx + 1)).get('action')
+  return raw !== null && raw !== '' ? raw : undefined
+}
+
 export function withLoginAction(action: XiaohuanxiongLoginAction): string {
   return `${XIAOHUANXIONG_LOGIN_PATH}?action=${action}`
 }
 
 export function loginActionOf(url: string): XiaohuanxiongLoginAction | undefined {
-  const idx = url.indexOf('?')
-  if (idx === -1) return undefined
-  const raw = new URLSearchParams(url.slice(idx + 1)).get('action')
+  const raw = routeActionOf(url)
   if (
     raw === 'import' ||
     raw === 'qr-start' ||
@@ -61,13 +78,161 @@ export function loginActionOf(url: string): XiaohuanxiongLoginAction | undefined
   return undefined
 }
 
-export interface XiaohuanxiongWebAccount {
-  signedIn: boolean
-  source: XiaohuanxiongAuthSource
+export type XiaohuanxiongAccountMode = 'manual' | 'pool'
+export type XiaohuanxiongCreditPosition = 'composer' | 'stats'
+
+export interface XiaohuanxiongPointsBalance {
+  availablePoints: number
+  dailyPoints: number
+  monthlyPoints: number
+  rewardPoints: number
+  topupPoints: number
+  enterpriseTopupPoints: number
+  totalChargeablePoints: number
+  enterpriseReserved: boolean
+  topupFrozen: boolean
+  fetchedAtMs: number
+}
+
+export interface XiaohuanxiongBillItem {
+  billId: string
+  eventName: string
+  points: number
+  createdAt: string
+  subtitle?: string
+  bizType?: string
+}
+
+export interface XiaohuanxiongOrgInfo {
+  orgCode: string
+  orgName: string
+  role?: string
+}
+
+export type XiaohuanxiongProbeOutcome =
+  | 'ok'
+  | 'rate-limited'
+  | 'out-of-credit'
+  | 'auth-failed'
+  | 'model-unavailable'
+  | 'transport-error'
+
+export interface XiaohuanxiongPoolProbeView {
+  outcome: XiaohuanxiongProbeOutcome
+  atMs: number
+  source: 'test-batch' | 'live-request'
+  retryAtMs?: number
+  modelId?: string
+  latencyMs?: number
+  tps?: number
+  message?: string
+}
+
+export type XiaohuanxiongPoolExclusionReason =
+  | 'excluded-by-user'
+  | 'below-credit-floor'
+  | 'auth-failed'
+  | 'out-of-credit'
+  | 'rate-limited'
+  | 'model-unavailable'
+  | 'transport-cooldown'
+  | 'expired-iam'
+
+export interface XiaohuanxiongWebPoolMember {
+  accountId: string
   userId?: string
   userName?: string
   officeIdentity: string
   orgName?: string
+  inPool: boolean
+  eligible: boolean
+  exclusion?: XiaohuanxiongPoolExclusionReason
+  retryAtMs?: number
+  points?: XiaohuanxiongPointsBalance
+  probe?: XiaohuanxiongPoolProbeView
+}
+
+export interface XiaohuanxiongWebPool {
+  mode: XiaohuanxiongAccountMode
+  targetModelId?: string
+  resolvedProbeModelId?: string
+  probeModelIsFree: boolean
+  creditFloor: number
+  activeAccountId?: string
+  lastRoutedAccountId?: string
+  accounts: readonly XiaohuanxiongWebPoolMember[]
+}
+
+export interface XiaohuanxiongWebAccountSummary {
+  accountId: string
+  userId?: string
+  userName?: string
+  officeIdentity: string
+  orgName?: string
+  orgs?: readonly XiaohuanxiongOrgInfo[]
+  source: Exclude<XiaohuanxiongAuthSource, 'none'>
+  isIamToken: boolean
+  expiresAtMs?: number
+  hasRefreshToken: boolean
+  isActive: boolean
+  inPool: boolean
+  updatedAtMs: number
+  points?: XiaohuanxiongPointsBalance
+  probe?: XiaohuanxiongPoolProbeView
+}
+
+export interface XiaohuanxiongTransferRecord {
+  account_id?: string
+  access_token: string
+  refresh_token?: string
+  office_identity?: string
+  org_name?: string
+  user_id?: string
+  user_uuid?: string
+  user_name?: string
+  expires_at_ms?: number
+  updated_at_ms?: number
+}
+
+export interface XiaohuanxiongTransferPreviewEntry {
+  index: number
+  accountId: string
+  userId?: string
+  userName?: string
+  officeIdentity: string
+  orgName?: string
+  hasToken: boolean
+  duplicate: boolean
+  valid: boolean
+  expiresAtMs?: number
+  error?: string
+}
+
+export interface XiaohuanxiongTransferPreview {
+  total: number
+  validCount: number
+  duplicateCount: number
+  invalidCount: number
+  entries: readonly XiaohuanxiongTransferPreviewEntry[]
+}
+
+export interface XiaohuanxiongBillingDiscount {
+  name: string
+  multiplier: number
+  startAt?: string
+  endAt?: string
+  active: boolean
+}
+
+export interface XiaohuanxiongWebAccount {
+  signedIn: boolean
+  source: XiaohuanxiongAuthSource
+  accountId?: string
+  userId?: string
+  userName?: string
+  officeIdentity: string
+  orgName?: string
+  orgs?: readonly XiaohuanxiongOrgInfo[]
   isIamToken?: boolean
   expiresAtMs?: number
   hasRefreshToken?: boolean
@@ -90,6 +255,8 @@ export interface XiaohuanxiongWebModel {
   contextWindow: number
   maxTokens: number
   multimodal: boolean
+  imageInputEnabled: boolean
+  imageInputOverride?: boolean
   canDisableThinking: boolean
   defaultThinkingLevel: RaccoonThinkingLevel
   thinkingLevels: readonly RaccoonThinkingLevel[]
@@ -97,6 +264,30 @@ export interface XiaohuanxiongWebModel {
   billingEffectiveMultiplier: number
   billingStatus: string
   billingStatusNote?: string
+  billingDiscounts?: readonly XiaohuanxiongBillingDiscount[]
+}
+
+export interface XiaohuanxiongWebFeatures {
+  enableWebSearch: boolean
+  enableImageTool: boolean
+  showCreditsInMainUi: boolean
+  creditPosition: XiaohuanxiongCreditPosition
+  showTurnPoints: boolean
+}
+
+export interface XiaohuanxiongWebPointsSnapshot {
+  activeAccountId?: string
+  points?: XiaohuanxiongPointsBalance
+  recentBills?: readonly XiaohuanxiongBillItem[]
+  accounts?: readonly {
+    accountId: string
+    userName?: string
+    officeIdentity: string
+    orgName?: string
+    isActive: boolean
+    points?: XiaohuanxiongPointsBalance
+  }[]
+  fetchedAtMs: number
 }
 
 export interface XiaohuanxiongWebStatus {
@@ -108,6 +299,12 @@ export interface XiaohuanxiongWebStatus {
   catalogSource: 'upstream' | 'saved' | 'fallback'
   defaultModelId: string
   account: XiaohuanxiongWebAccount
+  accounts: readonly XiaohuanxiongWebAccountSummary[]
+  activeAccountId?: string
+  points?: XiaohuanxiongPointsBalance
+  recentBills?: readonly XiaohuanxiongBillItem[]
+  pool: XiaohuanxiongWebPool
+  features: XiaohuanxiongWebFeatures
   desktopDetected: boolean
   desktopCandidates: readonly XiaohuanxiongWebDesktopCandidate[]
   models: readonly XiaohuanxiongWebModel[]

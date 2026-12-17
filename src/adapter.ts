@@ -36,6 +36,7 @@ import type {
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import {
   defaultDshEffortOf,
+  effectiveBillingOf,
   supportedDshEffortsOf,
   XIAOHUANXIONG_PROVIDER,
   XIAOHUANXIONG_PROVIDER_DISPLAY_NAME,
@@ -44,8 +45,14 @@ import {
   type XiaohuanxiongCatalog,
   type XiaohuanxiongModelInfo,
 } from './catalog.ts'
+import type { ContextRescue } from './context-rescue.ts'
 import { piAiRuntimeInfo, type PiAiGeneration } from './pi-ai-runtime.ts'
 import type { XiaohuanxiongShim } from './shim.ts'
+import {
+  captureXiaohuanxiongPoints,
+  XIAOHUANXIONG_POINTS_HEADER,
+  xiaohuanxiongPointsRequestId,
+} from './turn-credit-capture.ts'
 
 export const XIAOHUANXIONG_STREAM_IDLE_TIMEOUT_MS = 300_000
 export const HOST_FOREIGN_API = 'dsh-foreign'
@@ -112,7 +119,12 @@ export function xiaohuanxiongThinkingLevelMap(
   return map
 }
 
-function toPiModel(info: XiaohuanxiongModelInfo, baseUrl: string, providerId: string): Model<Api> {
+function toPiModel(
+  info: XiaohuanxiongModelInfo,
+  baseUrl: string,
+  providerId: string,
+  imageInputOverride?: boolean,
+): Model<Api> {
   const thinkingLevelMap = xiaohuanxiongThinkingLevelMap(info)
   return {
     id: info.id,
@@ -120,7 +132,7 @@ function toPiModel(info: XiaohuanxiongModelInfo, baseUrl: string, providerId: st
     api: 'openai-completions',
     provider: providerId,
     baseUrl,
-    input: xiaohuanxiongInputModalities(info),
+    input: xiaohuanxiongInputModalities(info, imageInputOverride),
     cost: NO_COST,
     contextWindow: info.contextWindow,
     maxTokens: info.maxTokens,
@@ -324,6 +336,20 @@ function transcript<T>(context: Context): T {
   return context as unknown as T
 }
 
+function withPointsHeader<T extends { headers?: Record<string, string | null> | undefined }>(
+  options: T | undefined,
+): T | undefined {
+  const reqId = xiaohuanxiongPointsRequestId()
+  if (reqId === undefined) return options
+  return {
+    ...(options ?? {}),
+    headers: {
+      ...(options?.headers ?? {}),
+      [XIAOHUANXIONG_POINTS_HEADER]: reqId,
+    },
+  } as unknown as T
+}
+
 function withBridgedContext(
   api: ProviderStreams,
   generation: PiAiGeneration,
@@ -338,12 +364,12 @@ function withBridgedContext(
   return {
     ...api,
     stream: (model, context, options) =>
-      api.stream(model, transcript<Parameters<typeof api.stream>[1]>(prepare(context)), options),
+      api.stream(model, transcript<Parameters<typeof api.stream>[1]>(prepare(context)), withPointsHeader(options)),
     streamSimple: (model, context, options) =>
       api.streamSimple(
         model,
         transcript<Parameters<typeof api.streamSimple>[1]>(prepare(context)),
-        options,
+        withPointsHeader(options),
       ),
   }
 }
@@ -357,17 +383,26 @@ class XiaohuanxiongPiAiAdapter extends PiAiAdapter {
   private readonly effortCapable: (model: string) => boolean
   private readonly defaultEffort: (model: string) => string | undefined
   private readonly modelBadge: (model: string) => LlmModelBadge | undefined
+  private readonly showTurnPoints: () => boolean
+  private readonly contextRescue: ContextRescue | undefined
+  private readonly contextWindowOf: (model: string) => number
 
   constructor(
     config: PiAiAdapterOptions,
     effortCapable: (model: string) => boolean,
     defaultEffort: (model: string) => string | undefined,
     modelBadge: (model: string) => LlmModelBadge | undefined,
+    showTurnPoints: () => boolean,
+    contextRescue: ContextRescue | undefined,
+    contextWindowOf: (model: string) => number,
   ) {
     super(config)
     this.effortCapable = effortCapable
     this.defaultEffort = defaultEffort
     this.modelBadge = modelBadge
+    this.showTurnPoints = showTurnPoints
+    this.contextRescue = contextRescue
+    this.contextWindowOf = contextWindowOf
   }
 
   override async listModels(provider: string): Promise<LlmModelInfo[]> {
@@ -388,6 +423,31 @@ class XiaohuanxiongPiAiAdapter extends PiAiAdapter {
     )
   }
 
+  private wrapStream(
+    run: () => AsyncIterable<StreamChunk>,
+    options: GenerateOptions,
+  ): AsyncIterable<StreamChunk> {
+    const withPoints = this.showTurnPoints() ? () => captureXiaohuanxiongPoints(run) : run
+    const rescue = this.contextRescue
+    const sessionId = (options as { sessionId?: unknown }).sessionId
+    if (rescue === undefined || typeof sessionId !== 'string' || sessionId === '') {
+      return withPoints()
+    }
+    const windowSize = this.contextWindowOf(options.model)
+    return (async function* () {
+      try {
+        yield* withPoints()
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/prompt is too long|payload too large|413/iu.test(msg)) {
+          const cause = /payload too large|413/iu.test(msg) ? 'body-bytes' : 'window'
+          await rescue.rescue(sessionId, windowSize, cause).catch(() => false)
+        }
+        throw err
+      }
+    })()
+  }
+
   override async prepareCall(
     provider: string,
     model: string,
@@ -397,12 +457,13 @@ class XiaohuanxiongPiAiAdapter extends PiAiAdapter {
     return {
       model: this.advertiseDefaultEffort(this.advertiseOffOnly(call.model)),
       stream: (options: GenerateOptions): AsyncIterable<StreamChunk> =>
-        call.stream(this.pinEffort(options)),
+        this.wrapStream(() => call.stream(this.pinEffort(options)), options),
     }
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return super.stream(this.pinEffort(options))
+    const pinned = this.pinEffort(options)
+    return this.wrapStream(() => super.stream(pinned), pinned)
   }
 
   private advertiseDefaultEffort(info: LlmResolvedModelInfo): LlmResolvedModelInfo {
@@ -435,6 +496,9 @@ export interface XiaohuanxiongAdapterOptions {
   provider?: string
   displayName?: string
   resolveAttachments?: () => AttachmentStore | undefined
+  modelImageInput?: () => Record<string, boolean>
+  showTurnPoints?: () => boolean
+  contextRescue?: ContextRescue
   piAiGeneration?: PiAiGeneration
 }
 
@@ -452,7 +516,10 @@ export function createXiaohuanxiongAdapter(
 
   const buildModels = (): Model<Api>[] => {
     const baseUrl = `${options.shim.baseUrl()}/v1`
-    return options.catalog.current().map(info => toPiModel(info, baseUrl, providerId))
+    const overrides = options.modelImageInput?.() ?? {}
+    return options.catalog
+      .current()
+      .map(info => toPiModel(info, baseUrl, providerId, overrides[info.id]))
   }
 
   const base = createProvider({
@@ -509,11 +576,12 @@ export function createXiaohuanxiongAdapter(
   const resolveModelBadge = (modelId: string): LlmModelBadge | undefined => {
     const info = options.catalog.find(modelId)
     if (info === undefined) return undefined
-    if (info.billingStatus === 'limited_free' || info.billingEffectiveMultiplier === 0) {
-      return { text: { en: 'Free', zh: info.billingStatusNote ?? '限免' }, tone: 'success' }
+    const billing = effectiveBillingOf(info)
+    if (billing.isFree) {
+      return { text: { en: 'Free', zh: billing.note ?? '限免' }, tone: 'success' }
     }
-    if (info.billingStatus === 'discount') {
-      return { text: { en: 'Sale', zh: info.billingStatusNote ?? '折扣' }, tone: 'info' }
+    if (billing.status === 'discount') {
+      return { text: { en: 'Sale', zh: billing.note ?? '折扣' }, tone: 'info' }
     }
     return undefined
   }
@@ -530,6 +598,9 @@ export function createXiaohuanxiongAdapter(
     effortCapable,
     resolveDefaultEffort,
     resolveModelBadge,
+    () => options.showTurnPoints?.() !== false,
+    options.contextRescue,
+    modelId => options.catalog.find(modelId)?.contextWindow ?? 1_000_000,
   )
 
   return {

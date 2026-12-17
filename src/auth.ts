@@ -12,14 +12,20 @@ import { createServer, type Server } from 'node:http'
 import { release as osRelease } from 'node:os'
 import { renderQrSvg } from './qr.ts'
 import type {
+  XiaohuanxiongAccountMode,
   XiaohuanxiongLoginPollResponse,
   XiaohuanxiongLoginStartResponse,
+  XiaohuanxiongOrgInfo,
 } from './status-paths.ts'
+import { orderedFailoverCandidates, type PoolMemberInput } from './account-pool.ts'
+import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
 import {
   decodeJwtClaims,
   isCredentialExpired,
+  isSameXiaohuanxiongAccount,
   redactSecrets,
   toWebAccount,
+  xiaohuanxiongAccountId,
   type XiaohuanxiongCredential,
   type XiaohuanxiongCredentialStore,
 } from './store.ts'
@@ -85,6 +91,7 @@ export interface UserInfoResult {
   userName?: string
   officeIdentity: string
   orgName?: string
+  orgs?: XiaohuanxiongOrgInfo[]
 }
 
 export interface AuthHttpOptions {
@@ -212,13 +219,33 @@ export async function fetchUserInfo(
         : 'personal'
 
   let orgName: string | undefined
-  if (Array.isArray(data['orgs']) && officeIdentity !== 'personal') {
+  const orgs: XiaohuanxiongOrgInfo[] = []
+  if (Array.isArray(data['orgs'])) {
     for (const org of data['orgs']) {
       if (typeof org === 'object' && org !== null) {
         const o = org as Record<string, unknown>
-        if (o['code'] === officeIdentity || o['org_code'] === officeIdentity) {
-          if (typeof o['name'] === 'string' && o['name'].trim() !== '') {
-            orgName = o['name'].trim()
+        const orgCode =
+          typeof o['org_code'] === 'string' && o['org_code'].trim() !== ''
+            ? o['org_code'].trim()
+            : typeof o['code'] === 'string' && o['code'].trim() !== ''
+              ? o['code'].trim()
+              : ''
+        const name =
+          typeof o['name'] === 'string' && o['name'].trim() !== ''
+            ? o['name'].trim()
+            : typeof o['org_name'] === 'string' && o['org_name'].trim() !== ''
+              ? o['org_name'].trim()
+              : orgCode
+        const role =
+          typeof o['role'] === 'string' && o['role'].trim() !== '' ? o['role'].trim() : undefined
+        if (orgCode !== '') {
+          orgs.push({
+            orgCode,
+            orgName: name,
+            ...(role === undefined ? {} : { role }),
+          })
+          if (officeIdentity !== 'personal' && orgCode === officeIdentity) {
+            orgName = name
           }
         }
       }
@@ -231,6 +258,7 @@ export async function fetchUserInfo(
     ...(userName === undefined ? {} : { userName }),
     officeIdentity,
     ...(orgName === undefined ? {} : { orgName }),
+    ...(orgs.length > 0 ? { orgs } : {}),
   }
 }
 
@@ -566,18 +594,19 @@ export async function verifyAndSaveToken(
   }
   const identityHint = input.officeIdentity?.trim() || 'personal'
   const userInfo = await fetchUserInfo(token, identityHint, httpOptions)
-  return store.saveCredential(
+  return store.upsertAccount(
     {
       accessToken: token,
       refreshToken: input.refreshToken,
       officeIdentity: userInfo.officeIdentity,
       orgName: input.orgName ?? userInfo.orgName,
       orgRole: input.orgRole,
+      orgs: userInfo.orgs,
       userId: userInfo.userId,
       userUuid: userInfo.userUuid,
       userName: userInfo.userName,
     },
-    origin,
+    { origin, setActive: true },
   )
 }
 
@@ -613,7 +642,7 @@ export class XiaohuanxiongAuthManager {
   private readonly store: XiaohuanxiongCredentialStore
   private readonly httpOptions: AuthHttpOptions
   private readonly sessions = new Map<string, QrSessionState | BrowserSessionState>()
-  private refreshInFlight: Promise<XiaohuanxiongCredential> | undefined
+  private readonly refreshInFlightByAccount = new Map<string, Promise<XiaohuanxiongCredential>>()
   private readonly onAuthenticated: (() => void) | undefined
 
   constructor(
@@ -630,11 +659,15 @@ export class XiaohuanxiongAuthManager {
    * when `now + 300s >= exp` (or when `forceRefresh: true` after a `401`/`200003`).
    */
   async acquireValidCredential(options: {
+    accountId?: string
     forceRefresh?: boolean
     rejectedToken?: string
     signal?: AbortSignal
   } = {}): Promise<XiaohuanxiongCredential> {
-    const current = await this.store.resolve({ persistSilentImport: true })
+    const current = await this.store.resolve({
+      persistSilentImport: true,
+      ...(options.accountId === undefined ? {} : { accountId: options.accountId }),
+    })
     if (current === undefined) {
       throw new XiaohuanxiongAuthError(
         'AUTH_REQUIRED',
@@ -642,6 +675,17 @@ export class XiaohuanxiongAuthManager {
       )
     }
 
+    return this.ensureFreshCredential(current, options)
+  }
+
+  async ensureFreshCredential(
+    current: XiaohuanxiongCredential,
+    options: {
+      forceRefresh?: boolean
+      rejectedToken?: string
+      signal?: AbortSignal
+    } = {},
+  ): Promise<XiaohuanxiongCredential> {
     // If another request already refreshed past `rejectedToken`, return the fresh credential immediately
     if (
       options.forceRefresh === true &&
@@ -654,31 +698,47 @@ export class XiaohuanxiongAuthManager {
 
     const needsRefresh =
       options.forceRefresh === true ||
+      isCredentialExpired(current) ||
       (!current.isIamToken &&
         Boolean(current.refreshToken) &&
         isCredentialExpired(current, Date.now(), AUTH_REFRESH_WINDOW_SEC))
 
     if (!needsRefresh) {
-      if (isCredentialExpired(current)) {
-        throw new XiaohuanxiongAuthError(
-          'AUTH_EXPIRED',
-          'SenseTime Xiaohuanxiong login token has expired. Please sign in again.',
-        )
-      }
       return current
     }
 
-    // IAM tokens have no refresh endpoint; check if local Desktop `auth.json` has a newer token
+    const accountId = current.accountId ?? xiaohuanxiongAccountId(current)
+
+    // IAM tokens have no refresh endpoint; check if local Desktop `auth.json` has a newer token for this account
     if (current.isIamToken || !current.refreshToken) {
       const desktopCandidates = await this.store.inspectDesktopCandidates()
       const fresher = desktopCandidates.find(
         c =>
           c.credential !== undefined &&
           c.credential.accessToken !== current.accessToken &&
-          !isCredentialExpired(c.credential),
+          !isCredentialExpired(c.credential) &&
+          isSameXiaohuanxiongAccount(c.credential, current),
       )
       if (fresher?.credential !== undefined && !(await this.store.isExplicitlyLoggedOut())) {
-        return this.store.saveCredential(fresher.credential, 'desktop-auto')
+        return this.store.upsertAccount(
+          {
+            accessToken: fresher.credential.accessToken,
+            refreshToken: fresher.credential.refreshToken,
+            officeIdentity: current.officeIdentity,
+            orgName: current.orgName ?? fresher.credential.orgName,
+            orgRole: current.orgRole ?? fresher.credential.orgRole,
+            orgs: current.orgs,
+            userId: current.userId,
+            userUuid: current.userUuid,
+            userName: current.userName ?? fresher.credential.userName,
+            issuedAtSec: fresher.credential.issuedAtSec,
+            expiresAtSec: fresher.credential.expiresAtSec,
+          },
+          {
+            origin: 'desktop-auto',
+            setActive: false,
+          },
+        )
       }
       throw new XiaohuanxiongAuthError(
         'AUTH_EXPIRED',
@@ -687,31 +747,94 @@ export class XiaohuanxiongAuthManager {
     }
 
     const refreshToken = current.refreshToken
-    this.refreshInFlight ??= (async () => {
-      try {
-        const refreshed = await refreshAccessToken(refreshToken, current.accessToken, {
-          ...this.httpOptions,
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-        })
-        return await this.store.saveCredential(
-          {
-            accessToken: refreshed.accessToken,
-            refreshToken: refreshed.refreshToken,
-            officeIdentity: current.officeIdentity,
-            orgName: current.orgName,
-            orgRole: current.orgRole,
-            userId: current.userId,
-            userUuid: current.userUuid,
-            userName: current.userName,
-          },
-          'manual',
-        )
-      } finally {
-        this.refreshInFlight = undefined
-      }
-    })()
+    let inflight = this.refreshInFlightByAccount.get(accountId)
+    if (inflight === undefined) {
+      inflight = (async () => {
+        try {
+          const refreshed = await refreshAccessToken(refreshToken, current.accessToken, {
+            ...this.httpOptions,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          })
+          return await this.store.upsertAccount(
+            {
+              accessToken: refreshed.accessToken,
+              refreshToken: refreshed.refreshToken,
+              officeIdentity: current.officeIdentity,
+              orgName: current.orgName,
+              orgRole: current.orgRole,
+              orgs: current.orgs,
+              userId: current.userId,
+              userUuid: current.userUuid,
+              userName: current.userName,
+            },
+            { origin: 'manual', setActive: false },
+          )
+        } finally {
+          this.refreshInFlightByAccount.delete(accountId)
+        }
+      })()
+      this.refreshInFlightByAccount.set(accountId, inflight)
+    }
 
-    return this.refreshInFlight
+    return inflight
+  }
+
+  /**
+   * Resolve ordered candidate credentials for an upstream chat request:
+   * - In `'manual'` mode: returns only the selected/active account (never fails over silently).
+   * - In `'pool'` mode: returns all eligible pool accounts ordered by `rankPool`.
+   */
+  async resolveRoutingCandidates(options: {
+    modelId?: string
+    accountMode?: XiaohuanxiongAccountMode
+    activeAccountId?: string
+    poolExcludedAccountIds?: readonly string[]
+    poolCreditFloor?: number
+    poolStore?: XiaohuanxiongPoolStore
+  } = {}): Promise<XiaohuanxiongCredential[]> {
+    const mode = options.accountMode ?? 'manual'
+    if (mode === 'manual') {
+      const cred = await this.acquireValidCredential(
+        options.activeAccountId ? { accountId: options.activeAccountId } : {},
+      )
+      return [cred]
+    }
+
+    const listed = await this.store.listAccounts()
+    if (listed.loggedOut || listed.accounts.length === 0) {
+      throw new XiaohuanxiongAuthError(
+        'AUTH_REQUIRED',
+        'Not signed in to SenseTime Xiaohuanxiong. Open DSH Settings -> Xiaohuanxiong or run `dsh plugin exec dsh-connect-xiaohuanxiong login`.',
+      )
+    }
+
+    const poolState = options.poolStore ? await options.poolStore.read() : undefined
+    const excludedSet = new Set(options.poolExcludedAccountIds ?? [])
+    const memberInputs: PoolMemberInput[] = listed.accounts.map(cred => {
+      const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+      return {
+        accountId,
+        credential: { ...cred, accountId },
+        inPool: !excludedSet.has(accountId),
+        points: poolState?.points[accountId],
+        probe: poolState?.probes[accountId],
+      }
+    })
+
+    const ranked = orderedFailoverCandidates(memberInputs, {
+      modelId: options.modelId,
+      creditFloor: options.poolCreditFloor ?? 0,
+      lastRoutedAccountId: poolState?.lastRoutedAccountId ?? options.activeAccountId ?? listed.activeAccountId,
+    })
+
+    if (ranked.length === 0) {
+      const fallback = await this.acquireValidCredential(
+        options.activeAccountId ? { accountId: options.activeAccountId } : {},
+      )
+      return [fallback]
+    }
+
+    return ranked.map(item => item.credential)
   }
 
   private pruneExpiredSessions(): void {
@@ -993,18 +1116,19 @@ export class XiaohuanxiongAuthManager {
         credential.officeIdentity,
         this.httpOptions,
       )
-      const enriched = await this.store.saveCredential(
+      const enriched = await this.store.upsertAccount(
         {
           accessToken: credential.accessToken,
           refreshToken: credential.refreshToken,
           officeIdentity: info.officeIdentity,
           orgName: credential.orgName ?? info.orgName,
           orgRole: credential.orgRole,
+          orgs: info.orgs,
           userId: info.userId,
           userUuid: info.userUuid,
           userName: info.userName,
         },
-        'desktop-import',
+        { origin: 'desktop-import', setActive: true },
       )
       this.onAuthenticated?.()
       return enriched
