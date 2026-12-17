@@ -24,6 +24,7 @@ import {
   type ParsedModelCatalog,
   type XiaohuanxiongCatalog,
 } from './catalog.ts'
+import { DEFAULT_CATALOG_REFRESH_HOURS } from './catalog-schedule.ts'
 import {
   hostIsLoopback,
   hostMatchesListener,
@@ -48,6 +49,7 @@ import {
   type XiaohuanxiongAccountMode,
   type XiaohuanxiongBillItem,
   type XiaohuanxiongPointsBalance,
+  type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongProbeResponse,
   type XiaohuanxiongWebAccountSummary,
   type XiaohuanxiongWebFeatures,
@@ -84,6 +86,8 @@ export interface XiaohuanxiongStatusRouteDeps {
   probeModel: (modelId: string, signal?: AbortSignal) => Promise<XiaohuanxiongProbeResponse>
   poolStore?: XiaohuanxiongPoolStore
   accountMode?: () => XiaohuanxiongAccountMode
+  poolStrategy?: () => XiaohuanxiongPoolStrategy
+  /** @deprecated Vault `activeAccountId` is the sole runtime source of truth. */
   activeAccountId?: () => string | undefined
   poolExcludedAccountIds?: () => readonly string[]
   poolTargetModelId?: () => string | undefined
@@ -104,6 +108,7 @@ const DEFAULT_FEATURES: XiaohuanxiongWebFeatures = {
   showCreditsInMainUi: true,
   creditPosition: 'composer',
   showTurnPoints: true,
+  catalogRefreshHours: DEFAULT_CATALOG_REFRESH_HOURS,
 }
 
 interface AccountPointsCacheEntry {
@@ -129,6 +134,33 @@ function getPointsCache(store: XiaohuanxiongCredentialStore): Map<string, Accoun
     pointsCacheByStore.set(store, map)
   }
   return map
+}
+
+export function invalidatePointsCache(
+  store: XiaohuanxiongCredentialStore,
+  accountId?: string,
+): void {
+  const map = pointsCacheByStore.get(store)
+  if (map === undefined) return
+  if (accountId === undefined) {
+    map.clear()
+  } else {
+    map.delete(accountId)
+  }
+}
+
+export function updatePointsCache(
+  store: XiaohuanxiongCredentialStore,
+  accountId: string,
+  points: XiaohuanxiongPointsBalance,
+): void {
+  const map = getPointsCache(store)
+  const prev = map.get(accountId)
+  map.set(accountId, {
+    points,
+    ...(prev?.recentBills === undefined ? {} : { recentBills: prev.recentBills }),
+    attemptedAtMs: Date.now(),
+  })
 }
 
 function getPoolStore(deps: XiaohuanxiongStatusRouteDeps): XiaohuanxiongPoolStore {
@@ -230,17 +262,14 @@ async function listEffectiveAccounts(deps: XiaohuanxiongStatusRouteDeps): Promis
   }
 
   const accounts = [...byId.values()]
-  const configuredActiveId = deps.activeAccountId?.()?.trim() || undefined
   const activeAccountId =
-    configuredActiveId !== undefined && byId.has(configuredActiveId)
-      ? configuredActiveId
-      : listed.activeAccountId !== undefined && byId.has(listed.activeAccountId)
-        ? listed.activeAccountId
-        : resolved !== undefined
-          ? idOf(resolved)
-          : accounts[0] !== undefined
-            ? idOf(accounts[0])
-            : undefined
+    listed.activeAccountId !== undefined && byId.has(listed.activeAccountId)
+      ? listed.activeAccountId
+      : resolved !== undefined
+        ? idOf(resolved)
+        : accounts[0] !== undefined
+          ? idOf(accounts[0])
+          : undefined
 
   const activeCred = activeAccountId !== undefined ? byId.get(activeAccountId) ?? resolved : resolved
 
@@ -386,6 +415,7 @@ export async function buildXiaohuanxiongWebStatus(
   })
 
   const mode: XiaohuanxiongAccountMode = deps.accountMode?.() ?? 'manual'
+  const strategy: XiaohuanxiongPoolStrategy = deps.poolStrategy?.() ?? 'daily-first'
   const targetModelId = deps.poolTargetModelId?.()?.trim() || undefined
   const creditFloor = Math.max(0, deps.poolCreditFloor?.() ?? 0)
   const resolvedProbe = resolveProbeModel(allModels, targetModelId, nowMs)
@@ -405,6 +435,7 @@ export async function buildXiaohuanxiongWebStatus(
 
   const ranked = rankPool(memberInputs, {
     ...(resolvedProbe.modelId === undefined ? {} : { modelId: resolvedProbe.modelId }),
+    strategy,
     creditFloor,
     ...(poolState.lastRoutedAccountId !== undefined
       ? { lastRoutedAccountId: poolState.lastRoutedAccountId }
@@ -430,6 +461,7 @@ export async function buildXiaohuanxiongWebStatus(
 
   const pool: XiaohuanxiongWebPool = {
     mode,
+    strategy,
     ...(targetModelId === undefined ? {} : { targetModelId }),
     ...(resolvedProbe.modelId === undefined ? {} : { resolvedProbeModelId: resolvedProbe.modelId }),
     probeModelIsFree: resolvedProbe.isFree,

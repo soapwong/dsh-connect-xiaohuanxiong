@@ -44,7 +44,7 @@ export const XIAOHUANXIONG_COMPOSER_CSS = `
 .dsm-xhx-composer-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#ea863f);outline-offset:1px}
 .dsm-xhx-composer-panel{
   position:fixed;z-index:1100;box-sizing:border-box;
-  width:min(284px,calc(100vw - 24px));padding:12px;
+  width:min(316px,calc(100vw - 24px));padding:12px;
   border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.28));
   border-radius:var(--dsw-radius-lg,12px);
   background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-2,#1f2128));
@@ -72,6 +72,7 @@ export const XIAOHUANXIONG_COMPOSER_CSS = `
 .dsm-xhx-composer-table tbody td,.dsm-xhx-composer-table tbody th{padding:4px 0;vertical-align:middle}
 .dsm-xhx-composer-table tbody th{font-weight:400;text-align:left}
 .dsm-xhx-composer-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--dsw-alias-label-primary,#f1f5f9)}
+.dsm-xhx-composer-pts-sub{display:block;font-size:10px;line-height:14px;font-weight:400;color:var(--dsw-alias-label-tertiary,#9aa0a8)}
 .dsm-xhx-composer-row-active .dsm-xhx-composer-num{font-weight:600}
 .dsm-xhx-composer-switch{
   appearance:none;display:flex;align-items:center;gap:7px;width:100%;

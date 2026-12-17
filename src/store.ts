@@ -887,31 +887,74 @@ export class XiaohuanxiongCredentialStore {
       }
     }
 
+    const vaultWasEmpty = byId.size === 0
+    let resolvedActiveId = doc?.activeAccountId
+
     if (options.includeDesktop !== false && !loggedOut && this.autoImportEnabled()) {
       const desktop = (await this.inspectDesktopCandidates()).find(c => c.credential !== undefined)
       if (desktop?.credential !== undefined) {
         const dCred = desktop.credential
-        const dId = xiaohuanxiongAccountId(dCred)
         const matched = [...byId.entries()].find(([, cred]) =>
           isSameXiaohuanxiongAccount(cred, dCred),
         )
         if (matched === undefined) {
-          byId.set(dId, { ...dCred, accountId: dId })
+          if (!isCredentialExpired(dCred)) {
+            const persisted = await this.upsertAccount(
+              {
+                accessToken: dCred.accessToken,
+                refreshToken: dCred.refreshToken,
+                officeIdentity: dCred.officeIdentity,
+                orgName: dCred.orgName,
+                orgRole: dCred.orgRole,
+                userId: dCred.userId,
+                userUuid: dCred.userUuid,
+                userName: dCred.userName,
+                issuedAtSec: dCred.issuedAtSec,
+                expiresAtSec: dCred.expiresAtSec,
+              },
+              { origin: 'desktop-auto', setActive: vaultWasEmpty },
+            )
+            const persistedId = persisted.accountId ?? xiaohuanxiongAccountId(persisted)
+            byId.set(persistedId, { ...persisted, accountId: persistedId })
+            if (vaultWasEmpty) {
+              resolvedActiveId = persistedId
+            }
+          }
         } else {
           const [existingKey, existing] = matched
-          if (
+          const isStrictlyFresher =
             !isCredentialExpired(dCred) &&
+            dCred.accessToken !== existing.accessToken &&
             (isCredentialExpired(existing) ||
-              (dCred.issuedAtSec ?? 0) > (existing.issuedAtSec ?? 0))
-          ) {
-            byId.set(existingKey, {
-              ...existing,
-              accessToken: dCred.accessToken,
-              ...(dCred.refreshToken !== undefined ? { refreshToken: dCred.refreshToken } : {}),
-              ...(dCred.issuedAtSec !== undefined ? { issuedAtSec: dCred.issuedAtSec } : {}),
-              ...(dCred.expiresAtSec !== undefined ? { expiresAtSec: dCred.expiresAtSec } : {}),
-              updatedAtMs: dCred.updatedAtMs,
-            })
+              (dCred.issuedAtSec ?? 0) > (existing.issuedAtSec ?? 0) ||
+              (dCred.expiresAtSec !== undefined &&
+                existing.expiresAtSec !== undefined &&
+                dCred.expiresAtSec > existing.expiresAtSec))
+          if (isStrictlyFresher) {
+            const persisted = await this.upsertAccount(
+              {
+                accessToken: dCred.accessToken,
+                refreshToken: dCred.refreshToken,
+                officeIdentity: existing.officeIdentity,
+                orgName: existing.orgName ?? dCred.orgName,
+                orgRole: existing.orgRole ?? dCred.orgRole,
+                orgs: existing.orgs,
+                userId: existing.userId,
+                userUuid: existing.userUuid,
+                userName: existing.userName ?? dCred.userName,
+                issuedAtSec: dCred.issuedAtSec,
+                expiresAtSec: dCred.expiresAtSec,
+              },
+              { origin: 'desktop-auto', setActive: false },
+            )
+            const persistedId = persisted.accountId ?? xiaohuanxiongAccountId(persisted)
+            if (persistedId !== existingKey) {
+              byId.delete(existingKey)
+              if (resolvedActiveId === existingKey) {
+                resolvedActiveId = persistedId
+              }
+            }
+            byId.set(persistedId, { ...persisted, accountId: persistedId })
           }
         }
       }
@@ -919,8 +962,8 @@ export class XiaohuanxiongCredentialStore {
 
     const accounts = [...byId.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs)
     const activeAccountId =
-      doc?.activeAccountId !== undefined && byId.has(doc.activeAccountId)
-        ? doc.activeAccountId
+      resolvedActiveId !== undefined && byId.has(resolvedActiveId)
+        ? resolvedActiveId
         : accounts[0] !== undefined
           ? xiaohuanxiongAccountId(accounts[0])
           : undefined

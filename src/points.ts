@@ -16,6 +16,10 @@ export interface PointsFetchOptions {
   signal?: AbortSignal | undefined
 }
 
+export interface XiaohuanxiongBillItemWithBiz extends XiaohuanxiongBillItem {
+  bizId?: string
+}
+
 function asFiniteNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
@@ -79,7 +83,7 @@ export async function fetchPointsBills(
   cred: XiaohuanxiongCredential,
   params: { limit?: number; type?: string } = {},
   options: PointsFetchOptions = {},
-): Promise<XiaohuanxiongBillItem[]> {
+): Promise<XiaohuanxiongBillItemWithBiz[]> {
   const fetcher = options.fetcher ?? globalThis.fetch
   const origin = resolveOrigin(options.origin)
   const query = new URLSearchParams({
@@ -106,7 +110,7 @@ export async function fetchPointsBills(
       ? (parsed['data'] as Record<string, unknown>)
       : {}
   const items = Array.isArray(data['items']) ? data['items'] : []
-  const out: XiaohuanxiongBillItem[] = []
+  const out: XiaohuanxiongBillItemWithBiz[] = []
   for (const raw of items) {
     if (typeof raw !== 'object' || raw === null) continue
     const item = raw as Record<string, unknown>
@@ -115,6 +119,12 @@ export async function fetchPointsBills(
     const points = asFiniteNumber(item['points'], Number.NaN)
     const createdAt = typeof item['created_at'] === 'string' ? item['created_at'] : ''
     if (billId === '' || !Number.isFinite(points)) continue
+    const bizId =
+      typeof item['biz_id'] === 'string' && item['biz_id'].trim() !== ''
+        ? item['biz_id'].trim()
+        : typeof item['bizId'] === 'string' && item['bizId'].trim() !== ''
+          ? item['bizId'].trim()
+          : undefined
     out.push({
       billId,
       eventName,
@@ -122,6 +132,7 @@ export async function fetchPointsBills(
       createdAt,
       ...(typeof item['subtitle'] === 'string' ? { subtitle: item['subtitle'] } : {}),
       ...(typeof item['biz_type'] === 'string' ? { bizType: item['biz_type'] } : {}),
+      ...(bizId === undefined ? {} : { bizId }),
     })
   }
   return out
@@ -156,4 +167,57 @@ export async function fetchSessionPointsConsumed(
   } catch {
     return null
   }
+}
+
+/**
+ * Attribute per-turn points consumed:
+ * 1. Query `/api/web/desktop/v1/sessions/:sessionId/points-consumed` (1.5s default timeout).
+ * 2. If `null` or `0`, query `/api/web/points/v2/bills?paging.limit=5&type=all` (2s default timeout)
+ *    and match any consumption bill (`points < 0`) whose `biz_id` contains `sessionId` or `turnId`.
+ * 3. Fail soft to `null` on any error or miss.
+ */
+export async function fetchTurnPointsConsumed(
+  cred: XiaohuanxiongCredential,
+  ids: { sessionId?: string | undefined; turnId?: string | undefined },
+  options: PointsFetchOptions = {},
+): Promise<number | null> {
+  const sessionId = ids.sessionId?.trim() || ''
+  const turnId = ids.turnId?.trim() || ''
+  if (sessionId === '' && turnId === '') return null
+
+  if (sessionId !== '') {
+    const sessionPts = await fetchSessionPointsConsumed(cred, sessionId, {
+      ...options,
+      timeoutMs: options.timeoutMs ?? 1_500,
+    })
+    if (sessionPts !== null && sessionPts > 0) {
+      return sessionPts
+    }
+  }
+
+  try {
+    const bills = await fetchPointsBills(
+      cred,
+      { limit: 5, type: 'all' },
+      {
+        ...options,
+        timeoutMs: options.timeoutMs ?? 2_000,
+      },
+    )
+    for (const bill of bills) {
+      if (bill.points >= 0) continue
+      const bizId = bill.bizId ?? ''
+      if (bizId === '') continue
+      if (
+        (turnId !== '' && bizId.includes(turnId)) ||
+        (sessionId !== '' && bizId.includes(sessionId))
+      ) {
+        return Math.abs(bill.points)
+      }
+    }
+  } catch {
+    // fail soft to null
+  }
+
+  return null
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "dsh-connect-xiaohuanxiong",
-    "description": "Connects SenseTime Xiaohuanxiong (Raccoon) models to DeepSeek Harness (dsh) with multi-account pool & auto-failover, read-only points overview & composer popover, model multipliers/vision overrides, native MCP web search, and native image generation."
+    "description": "Connects SenseTime Xiaohuanxiong (Raccoon) models to DeepSeek Harness (dsh) with daily-first multi-account pool failover, silent Desktop multi-account capture, periodic catalog refresh, read-only points overview & composer popover, native MCP web search, and image generation."
   }
 }

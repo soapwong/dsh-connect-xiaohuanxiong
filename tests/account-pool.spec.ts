@@ -356,6 +356,126 @@ describe('account pool routing, probe model selection, batch probing & live shim
     ])
   })
 
+  it('rankPool daily-first prioritizes dailyPoints > 0, rotates off dailyPoints === 0, and falls back cleanly vs sticky-balance', () => {
+    const nowMs = 1_700_000_250_000
+    const nowSec = Math.floor(nowMs / 1000)
+
+    const makeCustomBalance = (
+      availablePoints: number,
+      dailyPoints: number,
+    ): XiaohuanxiongPointsBalance => ({
+      ...makeBalance(availablePoints, nowMs),
+      dailyPoints,
+    })
+
+    const members: PoolMemberInput[] = [
+      {
+        accountId: 'acct-sticky-no-daily',
+        credential: makeCred({ accountId: 'acct-sticky-no-daily', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        points: makeCustomBalance(5000, 0),
+        probe: { outcome: 'ok', atMs: nowMs - 1000, source: 'test-batch' },
+      },
+      {
+        accountId: 'acct-unknown-pts',
+        credential: makeCred({ accountId: 'acct-unknown-pts', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        probe: { outcome: 'ok', atMs: nowMs - 1000, source: 'test-batch' },
+      },
+      {
+        accountId: 'acct-daily-untested',
+        credential: makeCred({ accountId: 'acct-daily-untested', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        points: makeCustomBalance(300, 100),
+      },
+      {
+        accountId: 'acct-daily-ok-low',
+        credential: makeCred({ accountId: 'acct-daily-ok-low', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        points: makeCustomBalance(800, 40),
+        probe: { outcome: 'ok', atMs: nowMs - 1000, source: 'test-batch' },
+      },
+      {
+        accountId: 'acct-daily-ok-high',
+        credential: makeCred({ accountId: 'acct-daily-ok-high', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        points: makeCustomBalance(200, 80),
+        probe: { outcome: 'ok', atMs: nowMs - 1000, source: 'test-batch' },
+      },
+    ]
+
+    // 1. Default strategy ('daily-first'): lastRouted has dailyPoints === 0 -> rotates to acct-daily-ok-high
+    const dailyFirst = rankPool(members, {
+      strategy: 'daily-first',
+      lastRoutedAccountId: 'acct-sticky-no-daily',
+      nowMs,
+    })
+    expect(dailyFirst.map(m => m.accountId)).toEqual([
+      'acct-daily-ok-high',
+      'acct-daily-ok-low',
+      'acct-daily-untested',
+      'acct-sticky-no-daily',
+      'acct-unknown-pts',
+    ])
+
+    // 2. Stay sticky within the dailyPoints > 0 tier while lastRouted still has dailyPoints > 0
+    const dailySticky = rankPool(members, {
+      strategy: 'daily-first',
+      lastRoutedAccountId: 'acct-daily-ok-low',
+      nowMs,
+    })
+    expect(dailySticky.map(m => m.accountId)).toEqual([
+      'acct-daily-ok-low',
+      'acct-daily-ok-high',
+      'acct-daily-untested',
+      'acct-sticky-no-daily',
+      'acct-unknown-pts',
+    ])
+
+    // 3. When NO eligible member has dailyPoints > 0, fall back to sticky -> ok -> availablePoints
+    const noDailyMembers: PoolMemberInput[] = [
+      {
+        accountId: 'a-sticky-zero',
+        credential: makeCred({ accountId: 'a-sticky-zero', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        points: makeCustomBalance(100, 0),
+      },
+      {
+        accountId: 'b-ok-rich',
+        credential: makeCred({ accountId: 'b-ok-rich', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+        points: makeCustomBalance(2000, 0),
+        probe: { outcome: 'ok', atMs: nowMs - 1000, source: 'test-batch' },
+      },
+      {
+        accountId: 'c-unknown',
+        credential: makeCred({ accountId: 'c-unknown', expiresAtSec: nowSec + 3600 }),
+        inPool: true,
+      },
+    ]
+    expect(
+      orderedFailoverCandidates(noDailyMembers, {
+        strategy: 'daily-first',
+        lastRoutedAccountId: 'a-sticky-zero',
+        nowMs,
+      }).map(m => m.accountId),
+    ).toEqual(['a-sticky-zero', 'b-ok-rich', 'c-unknown'])
+
+    // 4. 'sticky-balance' keeps sticky even when dailyPoints === 0 and ranks by ok + availablePoints
+    const stickyBalance = rankPool(members, {
+      strategy: 'sticky-balance',
+      lastRoutedAccountId: 'acct-sticky-no-daily',
+      nowMs,
+    })
+    expect(stickyBalance.map(m => m.accountId)).toEqual([
+      'acct-sticky-no-daily',
+      'acct-daily-ok-low',
+      'acct-daily-ok-high',
+      'acct-unknown-pts',
+      'acct-daily-untested',
+    ])
+  })
+
   it('testAllAccounts respects concurrency limit, persists probes & balances, and survives balance fetch failures', async () => {
     const scratch = await mkdtemp(join(tmpdir(), 'xhx-pool-batch-'))
     dirs.push(scratch)

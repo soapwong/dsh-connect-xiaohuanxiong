@@ -1,12 +1,15 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { XiaohuanxiongAuthManager } from '../src/auth.ts'
+import { XiaohuanxiongCatalog } from '../src/catalog.ts'
 import {
   toWebAccount,
   xiaohuanxiongAccountId,
   XiaohuanxiongCredentialStore,
 } from '../src/store.ts'
+import { buildXiaohuanxiongWebStatus } from '../src/web-status.ts'
 
 function buildTestJwt(claims: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
@@ -332,5 +335,137 @@ describe('Vault v2 multi-account store, v1 migration, org switching, desktop iso
       officeIdentity: 'personal',
       loggedOutExplicitly: true,
     })
+  })
+
+  it('silently captures new or fresher Desktop auth.json into Vault v2 without hijacking activeAccountId or doing redundant writes', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'xhx-desktop-silent-capture-'))
+    dirs.push(scratch)
+    const dshHome = join(scratch, 'dsh')
+    const fakeHome = join(scratch, 'home')
+    const desktopAuthDir = join(fakeHome, '.office-raccoon', 'agent', 'config')
+    await mkdir(desktopAuthDir, { recursive: true })
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const tokenA = buildTestJwt({ iss: 'xiaohuanxiong.com/web', id: '100000000001', iat: nowSec - 200, exp: nowSec + 7200 })
+    const tokenDesk1 = buildTestJwt({ iss: 'xiaohuanxiong.com/iam', id: '100000000002', iat: nowSec - 100, exp: nowSec + 7200 })
+    const tokenDesk2 = buildTestJwt({ iss: 'xiaohuanxiong.com/iam', id: '100000000002', iat: nowSec - 10, exp: nowSec + 14400 })
+
+    const store = new XiaohuanxiongCredentialStore({
+      dshHome,
+      platform: 'win32',
+      homeDir: fakeHome,
+      env: { USERPROFILE: fakeHome },
+      autoImportDesktop: () => true,
+    })
+
+    // Seed vault with account A as active
+    await store.upsertAccount(
+      { accessToken: tokenA, officeIdentity: 'personal', userId: '100000000001', userName: 'Alpha' },
+      { origin: 'manual', setActive: true },
+    )
+
+    // Place a different Desktop account B in auth.json
+    await writeFile(
+      join(desktopAuthDir, 'auth.json'),
+      JSON.stringify({ access_token: tokenDesk1, office_identity: 'personal' }),
+      'utf8',
+    )
+
+    // listAccounts() silently persists B into Vault v2 WITHOUT hijacking activeAccountId (remains A)
+    const listed1 = await store.listAccounts({ includeDesktop: true })
+    expect(listed1.activeAccountId).toBe('100000000001:personal')
+    expect(listed1.accounts.map(a => a.accountId).sort()).toEqual([
+      '100000000001:personal',
+      '100000000002:personal',
+    ])
+
+    // Verify B is actually persisted on disk in Vault v2 with origin 'desktop-auto'
+    const rawAfterCapture = JSON.parse(await readFile(store.vaultFile(), 'utf8')) as {
+      activeAccountId: string
+      accounts: Record<string, { accessToken: string; origin?: string }>
+    }
+    expect(rawAfterCapture.activeAccountId).toBe('100000000001:personal')
+    expect(rawAfterCapture.accounts['100000000002:personal']?.accessToken).toBe(tokenDesk1)
+    expect(rawAfterCapture.accounts['100000000002:personal']?.origin).toBe('desktop-auto')
+
+    // Calling listAccounts() again with unchanged Desktop token performs NO redundant write
+    const mtimeBefore = (await stat(store.vaultFile())).mtimeMs
+    await new Promise(resolve => setTimeout(resolve, 20))
+    await store.listAccounts({ includeDesktop: true })
+    const mtimeAfter = (await stat(store.vaultFile())).mtimeMs
+    expect(mtimeAfter).toBe(mtimeBefore)
+
+    // Updating Desktop auth.json with a strictly fresher token for B silently updates Vault B without changing active A
+    await writeFile(
+      join(desktopAuthDir, 'auth.json'),
+      JSON.stringify({ access_token: tokenDesk2, office_identity: 'personal' }),
+      'utf8',
+    )
+    const listed2 = await store.listAccounts({ includeDesktop: true })
+    expect(listed2.activeAccountId).toBe('100000000001:personal')
+    const rawAfterRefresh = JSON.parse(await readFile(store.vaultFile(), 'utf8')) as {
+      activeAccountId: string
+      accounts: Record<string, { accessToken: string }>
+    }
+    expect(rawAfterRefresh.activeAccountId).toBe('100000000001:personal')
+    expect(rawAfterRefresh.accounts['100000000002:personal']?.accessToken).toBe(tokenDesk2)
+  })
+
+  it('uses Vault activeAccountId as the sole runtime source of truth in web-status and auth routing', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'xhx-vault-ssot-'))
+    dirs.push(scratch)
+    const dshHome = join(scratch, 'dsh')
+    const store = new XiaohuanxiongCredentialStore({
+      dshHome,
+      homeDir: join(scratch, 'empty-home'),
+      env: {},
+    })
+
+    const exp = Math.floor(Date.now() / 1000) + 7200
+    const tokenA = buildTestJwt({ iss: 'xiaohuanxiong.com/web', id: '100000000001', exp })
+    const tokenB = buildTestJwt({ iss: 'xiaohuanxiong.com/web', id: '100000000002', exp })
+
+    await store.upsertAccount(
+      { accessToken: tokenA, officeIdentity: 'personal', userId: '100000000001', userName: 'Alpha' },
+      { origin: 'manual', setActive: true },
+    )
+    await store.upsertAccount(
+      { accessToken: tokenB, officeIdentity: 'personal', userId: '100000000002', userName: 'Beta' },
+      { origin: 'manual', setActive: false },
+    )
+
+    // Switch Vault active account to B
+    await store.selectAccount('100000000002:personal')
+
+    const auth = new XiaohuanxiongAuthManager(store)
+    const catalog = new XiaohuanxiongCatalog()
+
+    // Even when a stale activeAccountId callback returns A, both routing and web-status follow Vault (B)
+    const manualCandidates = await auth.resolveRoutingCandidates({
+      accountMode: 'manual',
+      activeAccountId: '100000000001:personal',
+    })
+    expect(manualCandidates[0]?.accountId).toBe('100000000002:personal')
+
+    const status = await buildXiaohuanxiongWebStatus({
+      store,
+      auth,
+      catalog,
+      providerEnabled: () => true,
+      autoImportDesktop: () => false,
+      includeHiddenModels: () => false,
+      enabledModelIds: () => [],
+      activeAccountId: () => '100000000001:personal',
+      refreshModels: async () => ({ models: [], defaultModelId: 'raccoon-090dd3' }),
+      probeModel: async () => ({ ok: true, model: 'raccoon-090dd3', latencyMs: 1 }),
+      fetcher: async () => new Response('offline', { status: 503 }),
+    })
+    expect(status.activeAccountId).toBe('100000000002:personal')
+    expect(status.account.accountId).toBe('100000000002:personal')
+    expect(status.pool.activeAccountId).toBe('100000000002:personal')
+    expect(status.pool.strategy).toBe('daily-first')
+    expect(status.features.catalogRefreshHours).toBe(6)
+
+    auth.dispose()
   })
 })

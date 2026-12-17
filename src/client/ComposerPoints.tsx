@@ -30,6 +30,7 @@ import { injectPluginStyle, XIAOHUANXIONG_COMPOSER_CSS } from './styles.ts'
 injectPluginStyle('dsh-connect-xiaohuanxiong/composer-points.css', XIAOHUANXIONG_COMPOSER_CSS)
 
 export const COMPOSER_POINTS_REFRESH_INTERVAL_MS = 300_000
+export const COMPOSER_POINTS_FOCUS_THROTTLE_MS = 15_000
 export const XIAOHUANXIONG_WEB_HOME_URL = 'https://xiaohuanxiong.com'
 
 const pointsNumberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
@@ -75,6 +76,7 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
   const [lastUpdatedMs, setLastUpdatedMs] = useState<number | undefined>(undefined)
 
   const mountedRef = useRef(true)
+  const lastStatusFetchMsRef = useRef(0)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
 
@@ -97,6 +99,7 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
   useDismissOnOutsidePointer(rootRef, open, setOpen, panelRef)
 
   const fetchStatus = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    lastStatusFetchMsRef.current = Date.now()
     try {
       const res = await fetch(resolveRequestUrl(XIAOHUANXIONG_STATUS_PATH), {
         headers: { accept: 'application/json' },
@@ -168,6 +171,27 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
     }
   }, [provider, hostHidden, hostPositionMismatch, fetchStatus])
 
+  // Lightweight focus / visibility refresh (throttled to at most once per 15s)
+  useEffect(() => {
+    if (provider !== XIAOHUANXIONG_PROVIDER || hostHidden || hostPositionMismatch) return undefined
+    if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
+    const controller = new AbortController()
+    const onFocusOrVisible = (): void => {
+      if (document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastStatusFetchMsRef.current < COMPOSER_POINTS_FOCUS_THROTTLE_MS) return
+      lastStatusFetchMsRef.current = now
+      void fetchStatus(controller.signal)
+    }
+    window.addEventListener('focus', onFocusOrVisible)
+    document.addEventListener('visibilitychange', onFocusOrVisible)
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible)
+      document.removeEventListener('visibilitychange', onFocusOrVisible)
+      controller.abort()
+    }
+  }, [provider, hostHidden, hostPositionMismatch, fetchStatus])
+
   // Fetch all vaulted accounts' balances ONLY when the popover opens
   useEffect(() => {
     if (!open || provider !== XIAOHUANXIONG_PROVIDER) return undefined
@@ -195,6 +219,10 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
 
   const activePoints = pointsSnapshot?.points ?? status?.points
   const pillText = `${t('composer.pillLabel')} · ${formatPointsCount(activePoints?.availablePoints)}`
+  const pillTitle =
+    activePoints === undefined
+      ? t('composer.panelTitle')
+      : `${t('points.available')}: ${formatPointsCount(activePoints.availablePoints)} · ${t('points.daily')}: ${formatPointsCount(activePoints.dailyPoints)} · ${t('points.reward')}: ${formatPointsCount(activePoints.rewardPoints)}`
 
   const rows: readonly PopoverAccountRow[] =
     pointsSnapshot?.accounts !== undefined && pointsSnapshot.accounts.length > 0
@@ -366,6 +394,13 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
                             'td',
                             { className: 'dsm-xhx-composer-num' },
                             formatPointsCount(pts?.availablePoints),
+                            pts !== undefined
+                              ? h(
+                                  'span',
+                                  { className: 'dsm-xhx-composer-pts-sub' },
+                                  `${t('points.daily')} ${formatPointsCount(pts.dailyPoints)} · ${t('points.reward')} ${formatPointsCount(pts.rewardPoints)}`,
+                                )
+                              : null,
                           ),
                         )
                       }),
@@ -405,6 +440,7 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
       {
         type: 'button',
         className: 'dsm-xhx-composer-trigger',
+        title: pillTitle,
         'aria-haspopup': 'dialog',
         'aria-expanded': open,
         onClick: () => setOpen(prev => !prev),

@@ -79,6 +79,7 @@ export function loginActionOf(url: string): XiaohuanxiongLoginAction | undefined
 }
 
 export type XiaohuanxiongAccountMode = 'manual' | 'pool'
+export type XiaohuanxiongPoolStrategy = 'daily-first' | 'sticky-balance'
 export type XiaohuanxiongCreditPosition = 'composer' | 'stats'
 
 export interface XiaohuanxiongPointsBalance {
@@ -154,6 +155,7 @@ export interface XiaohuanxiongWebPoolMember {
 
 export interface XiaohuanxiongWebPool {
   mode: XiaohuanxiongAccountMode
+  strategy: XiaohuanxiongPoolStrategy
   targetModelId?: string
   resolvedProbeModelId?: string
   probeModelIsFree: boolean
@@ -273,6 +275,7 @@ export interface XiaohuanxiongWebFeatures {
   showCreditsInMainUi: boolean
   creditPosition: XiaohuanxiongCreditPosition
   showTurnPoints: boolean
+  catalogRefreshHours: number
 }
 
 export interface XiaohuanxiongWebPointsSnapshot {

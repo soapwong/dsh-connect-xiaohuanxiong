@@ -67,6 +67,7 @@ const DEFAULT_FEATURES: XiaohuanxiongWebFeatures = {
   showCreditsInMainUi: true,
   creditPosition: 'composer',
   showTurnPoints: true,
+  catalogRefreshHours: 6,
 }
 
 const THINKING_LEVEL_OPTIONS: readonly ('' | RaccoonThinkingLevel)[] = [
@@ -259,6 +260,7 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       ? (raw as '' | RaccoonThinkingLevel)
       : ''
   })
+  const [catalogRefreshDraft, setCatalogRefreshDraft] = useState<string>('6')
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -310,6 +312,12 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
       })
     }
   }, [])
+
+  useEffect(() => {
+    if (status?.features?.catalogRefreshHours !== undefined) {
+      setCatalogRefreshDraft(String(status.features.catalogRefreshHours))
+    }
+  }, [status?.features?.catalogRefreshHours])
 
   useEffect(() => {
     void loadStatus()
@@ -582,6 +590,16 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
   const handleWritePref = async (key: string, value: unknown): Promise<void> => {
     await writeSettingField(settingsScope, key, value)
     await loadStatus()
+  }
+
+  const handleCatalogRefreshHoursCommit = async (): Promise<void> => {
+    if (!isScopeWritable(settingsScope)) return
+    const parsed = Number(catalogRefreshDraft)
+    const clean =
+      Number.isFinite(parsed) && parsed >= 0 ? Math.min(24, Math.floor(parsed)) : 6
+    setCatalogRefreshDraft(String(clean))
+    if (status !== null && clean === (status.features?.catalogRefreshHours ?? 6)) return
+    await handleWritePref('catalogRefreshHours', clean)
   }
 
   const handleToggleModel = async (model: XiaohuanxiongWebModel): Promise<void> => {
@@ -1494,6 +1512,50 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                 t('models.resetDefault'),
               )
             : null,
+        ),
+      ),
+      h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            flexWrap: 'wrap',
+            marginTop: '10px',
+            fontSize: '12px',
+          },
+        },
+        h(
+          'label',
+          { style: { display: 'inline-flex', alignItems: 'center', gap: '8px' } },
+          h('span', null, `${t('models.catalogRefreshHours')}:`),
+          h('input', {
+            type: 'number',
+            min: 0,
+            max: 24,
+            step: 1,
+            value: catalogRefreshDraft,
+            disabled: !writable || busy,
+            style: {
+              ...STYLES['selectSmall'],
+              width: '68px',
+              fontVariantNumeric: 'tabular-nums',
+            },
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+              setCatalogRefreshDraft(e.target.value),
+            onBlur: () => void handleCatalogRefreshHoursCommit(),
+            onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+              if (e.key === 'Enter') void handleCatalogRefreshHoursCommit()
+            },
+          }),
+          h(
+            'span',
+            { style: { opacity: 0.72, fontSize: '11px' } },
+            Number(catalogRefreshDraft) === 0
+              ? t('models.catalogRefreshManual')
+              : `${Math.min(24, Math.max(0, Math.floor(Number(catalogRefreshDraft) || 0)))}h`,
+          ),
         ),
       ),
       h(

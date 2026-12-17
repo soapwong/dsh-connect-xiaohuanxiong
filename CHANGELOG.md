@@ -2,6 +2,21 @@
 
 All notable changes to `dsh-connect-xiaohuanxiong` are documented in this file.
 
+## [0.1.2] - 2026-12-17
+
+### Added
+- **Daily-Free-Points-First Pool Scheduling (`daily-first`)**:
+  - Added configurable `poolStrategy` (`daily-first` default vs `sticky-balance`) in Settings and runtime pool routing.
+  - `daily-first` prioritizes pool accounts with expiring `dailyPoints > 0` before spending persistent `rewardPoints`, and displays each member's `dailyPoints` alongside `availablePoints` in the pool table.
+- **Unified Vault Single Source of Truth & Silent Desktop Multi-Account Capture**:
+  - Unified `activeAccountId` under the local Vault (`credentials.json`) as the single source of truth so Settings UI, Composer popover, and CLI account switches never fight over stale settings state.
+  - Enhanced silent Desktop `auth.json` synchronization to capture additional accounts automatically as you switch accounts in the SenseTime Xiaohuanxiong Desktop client without overwriting existing vaulted entries.
+- **Periodic Background Model Catalog Refresh**:
+  - Added `catalogRefreshHours` (`0` = manual only, `1`–`24` hours, default `6`) to periodically sync `/api/web/llm/v2/model_catalog` in the background so new models and time-bounded promo discounts stay up to date.
+- **Bill-Matched Per-Turn Points Attribution & Prompt Composer Refresh**:
+  - Improved per-turn points attribution with bill-matched deduction tracking.
+  - Added throttled (15s) `window` `focus` and `document` `visibilitychange` refresh to the Composer points pill, plus `dailyPoints` and `rewardPoints` breakdown in the pill tooltip and popover account rows.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added

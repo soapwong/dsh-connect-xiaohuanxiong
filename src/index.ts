@@ -85,6 +85,23 @@ import {
   type XiaohuanxiongModelInfo,
 } from './catalog.ts'
 import {
+  CATALOG_HOUR_MS,
+  catalogRefreshIntervalMs,
+  clampCatalogRefreshHours,
+  DEFAULT_CATALOG_REFRESH_HOURS,
+  DEFAULT_RATE_LIMIT_BACKOFF_MS,
+  initialCatalogScheduleState,
+  MAX_CATALOG_REFRESH_HOURS,
+  MAX_RATE_LIMIT_BACKOFF_MS,
+  MIN_CATALOG_REFRESH_HOURS,
+  nextCatalogRefreshDelayMs,
+  recordCatalogRefreshFailure,
+  recordCatalogRefreshSuccess,
+  TRANSIENT_ERROR_RETRY_MS,
+  type CatalogRefreshFailureInfo,
+  type CatalogScheduleState,
+} from './catalog-schedule.ts'
+import {
   createContextRescue,
   type ContextRescue,
   type ContextRescueDeps,
@@ -123,7 +140,9 @@ import {
   fetchPointsBalance,
   fetchPointsBills,
   fetchSessionPointsConsumed,
+  fetchTurnPointsConsumed,
   type PointsFetchOptions,
+  type XiaohuanxiongBillItemWithBiz,
 } from './points.ts'
 import {
   cooldownMsForOutcome,
@@ -152,6 +171,7 @@ import {
   type XiaohuanxiongBillItem,
   type XiaohuanxiongCreditPosition,
   type XiaohuanxiongPointsBalance,
+  type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongProbeResponse,
   type XiaohuanxiongWebPointsSnapshot,
   type XiaohuanxiongWebPool,
@@ -228,7 +248,9 @@ import {
 } from './web-search-provider-setting.ts'
 import {
   buildXiaohuanxiongWebStatus,
+  invalidatePointsCache,
   registerXiaohuanxiongStatusRoutes,
+  updatePointsCache,
 } from './web-status.ts'
 
 export {
@@ -241,6 +263,9 @@ export {
   buildUpstreamHeaders,
   buildXiaohuanxiongWebStatus,
   captureXiaohuanxiongPoints,
+  CATALOG_HOUR_MS,
+  catalogRefreshIntervalMs,
+  clampCatalogRefreshHours,
   classifyUpstreamFailure,
   clearHostHeartbeat,
   clearWebSearchTakeover,
@@ -252,6 +277,8 @@ export {
   createXiaohuanxiongShim,
   credentialOfTransferRecord,
   decodeJwtClaims,
+  DEFAULT_CATALOG_REFRESH_HOURS,
+  DEFAULT_RATE_LIMIT_BACKOFF_MS,
   DEFAULT_XIAOHUANXIONG_MODEL,
   discoverDesktopAuthCandidates,
   effectiveBillingOf,
@@ -262,10 +289,13 @@ export {
   fetchPointsBalance,
   fetchPointsBills,
   fetchSessionPointsConsumed,
+  fetchTurnPointsConsumed,
   fetchUserInfo,
   foldModernContext,
   generateQrCodeToken,
   generateXiaohuanxiongImage,
+  initialCatalogScheduleState,
+  invalidatePointsCache,
   isCredentialExpired,
   isFreeModel,
   isHeartbeatProcessAlive,
@@ -273,8 +303,12 @@ export {
   isSameXiaohuanxiongAccount,
   isXiaohuanxiongAuthError,
   mapEffortToRaccoonThinkingLevel,
+  MAX_CATALOG_REFRESH_HOURS,
   MAX_INPUT_IMAGE_BYTES,
+  MAX_RATE_LIMIT_BACKOFF_MS,
   measureTps,
+  MIN_CATALOG_REFRESH_HOURS,
+  nextCatalogRefreshDelayMs,
   orderedFailoverCandidates,
   outcomeOfFailure,
   parseDesktopAuthJson,
@@ -294,6 +328,8 @@ export {
   rankPool,
   readHostHeartbeat,
   readWebSearchTakeover,
+  recordCatalogRefreshFailure,
+  recordCatalogRefreshSuccess,
   recordXiaohuanxiongPoints,
   redactSecrets,
   refreshAccessToken,
@@ -310,9 +346,11 @@ export {
   sniffImageMime,
   takeoverPlan,
   testAllAccounts,
+  TRANSIENT_ERROR_RETRY_MS,
   transferRecordOf,
   unwrapVolatile,
   unwrapVolatileDeep,
+  updatePointsCache,
   verifyAndSaveToken,
   WEB_SEARCH_TAKEOVER_FILENAME,
   WEB_SETTINGS_NS,
@@ -362,6 +400,8 @@ export {
   xiaohuanxiongVaultFile,
   XiaohuanxiongWebSearchError,
   type BatchTestResult,
+  type CatalogRefreshFailureInfo,
+  type CatalogScheduleState,
   type ContextRescue,
   type ContextRescueDeps,
   type EffectiveBillingSnapshot,
@@ -384,6 +424,7 @@ export {
   type XiaohuanxiongAccountMode,
   type XiaohuanxiongAdapterHandle,
   type XiaohuanxiongBillItem,
+  type XiaohuanxiongBillItemWithBiz,
   type XiaohuanxiongCredential,
   type XiaohuanxiongCreditPosition,
   type XiaohuanxiongHostHeartbeat,
@@ -392,6 +433,7 @@ export {
   type XiaohuanxiongImageToolDeps,
   type XiaohuanxiongModelInfo,
   type XiaohuanxiongPointsBalance,
+  type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongProbeResponse,
   type XiaohuanxiongSearchDeps,
   type XiaohuanxiongShim,
@@ -428,10 +470,12 @@ export interface Config {
   trustedHosts?: string[]
   origin?: string
   accountMode?: XiaohuanxiongAccountMode
+  poolStrategy?: XiaohuanxiongPoolStrategy
   activeAccountId?: string
   poolExcludedAccountIds?: string[]
   poolTargetModelId?: string
   poolCreditFloor?: number
+  catalogRefreshHours?: number
   modelImageInput?: Record<string, boolean>
   showCreditsInMainUi?: boolean
   creditPosition?: XiaohuanxiongCreditPosition
@@ -545,11 +589,17 @@ export const Config: z<Config> = z.object({
       .default('manual')
       .description('Account routing mode: manual (selected account only) or pool (automatic failover across healthy accounts).'),
   ) as unknown as z<XiaohuanxiongAccountMode>,
+  poolStrategy: asVolatile(
+    z
+      .union([z.const('daily-first'), z.const('sticky-balance')])
+      .default('daily-first')
+      .description('Pool scheduling strategy: daily-first (consume daily points first, then rotate) or sticky-balance.'),
+  ) as unknown as z<XiaohuanxiongPoolStrategy>,
   activeAccountId: asVolatile(
     z
       .string()
       .default('')
-      .description('Optional explicit active account ID override (empty = follow vault selection).'),
+      .description('Legacy compatibility field; Vault activeAccountId is the runtime source of truth.'),
   ) as unknown as z<string>,
   poolExcludedAccountIds: asVolatile(
     z
@@ -569,6 +619,14 @@ export const Config: z<Config> = z.object({
       .min(0)
       .default(0)
       .description('Minimum available points threshold below which pool routing skips an account (0 = disabled).'),
+  ) as unknown as z<number>,
+  catalogRefreshHours: asVolatile(
+    z
+      .number()
+      .min(0)
+      .max(MAX_CATALOG_REFRESH_HOURS)
+      .default(DEFAULT_CATALOG_REFRESH_HOURS)
+      .description('Periodic background model catalog refresh interval in hours (1-24; 0 disables periodic refresh).'),
   ) as unknown as z<number>,
   modelImageInput: asVolatile(
     z
@@ -632,6 +690,8 @@ function readConfigSnapshot(
     ? unwrapped.trustedHosts.filter((h): h is string => typeof h === 'string' && h.trim() !== '')
     : []
   const accountMode: XiaohuanxiongAccountMode = unwrapped.accountMode === 'pool' ? 'pool' : 'manual'
+  const poolStrategy: XiaohuanxiongPoolStrategy =
+    unwrapped.poolStrategy === 'sticky-balance' ? 'sticky-balance' : 'daily-first'
   const activeAccountId =
     typeof unwrapped.activeAccountId === 'string' ? unwrapped.activeAccountId.trim() : ''
   const poolExcludedAccountIds = Array.isArray(unwrapped.poolExcludedAccountIds)
@@ -647,6 +707,9 @@ function readConfigSnapshot(
     unwrapped.poolCreditFloor >= 0
       ? unwrapped.poolCreditFloor
       : 0
+  const catalogRefreshHours = clampCatalogRefreshHours(
+    typeof unwrapped.catalogRefreshHours === 'number' ? unwrapped.catalogRefreshHours : undefined,
+  )
   const modelImageInput: Record<string, boolean> = {}
   if (
     typeof unwrapped.modelImageInput === 'object' &&
@@ -676,10 +739,12 @@ function readConfigSnapshot(
     lastCatalog,
     trustedHosts,
     accountMode,
+    poolStrategy,
     activeAccountId,
     poolExcludedAccountIds,
     poolTargetModelId,
     poolCreditFloor,
+    catalogRefreshHours,
     modelImageInput,
     showCreditsInMainUi,
     creditPosition,
@@ -715,9 +780,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
 
   const initialSnap = current()
   let lastSyncedConfigActiveId = initialSnap.activeAccountId
-  if (initialSnap.activeAccountId !== '') {
-    await store.selectAccount(initialSnap.activeAccountId).catch(() => undefined)
-  }
 
   const catalog = new XiaohuanxiongCatalog(
     initialSnap.lastCatalog.length > 0 ? initialSnap.lastCatalog : FALLBACK_XIAOHUANXIONG_MODELS,
@@ -733,6 +795,45 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   )
 
   let adapterHandle: XiaohuanxiongAdapterHandle | undefined
+  let catalogScheduleState: CatalogScheduleState = initialCatalogScheduleState()
+  let catalogRefreshTimer: ReturnType<typeof setTimeout> | undefined
+
+  const clearCatalogRefreshTimer = (): void => {
+    if (catalogRefreshTimer !== undefined) {
+      clearTimeout(catalogRefreshTimer)
+      catalogRefreshTimer = undefined
+    }
+  }
+
+  const rescheduleCatalogRefresh = (): void => {
+    clearCatalogRefreshTimer()
+    const snap = current()
+    if (stopped || !snap.enabled) return
+    const delayMs = nextCatalogRefreshDelayMs(catalogScheduleState, snap.catalogRefreshHours)
+    if (delayMs === undefined) return
+    catalogRefreshTimer = setTimeout(() => {
+      catalogRefreshTimer = undefined
+      if (stopped || !current().enabled) return
+      void (async () => {
+        const existing = await store.resolve({ persistSilentImport: false })
+        if (stopped || !current().enabled) return
+        if (existing === undefined) {
+          catalogScheduleState = recordCatalogRefreshSuccess(catalogScheduleState)
+          rescheduleCatalogRefresh()
+          return
+        }
+        try {
+          await refreshLiveCatalog()
+        } catch (error: unknown) {
+          const httpStatus =
+            error instanceof XiaohuanxiongUpstreamError ? error.classified.httpStatus : undefined
+          catalogScheduleState = recordCatalogRefreshFailure(catalogScheduleState, { httpStatus })
+          rescheduleCatalogRefresh()
+        }
+      })()
+    }, delayMs)
+    catalogRefreshTimer.unref?.()
+  }
 
   const refreshLiveCatalog = async (signal?: AbortSignal): Promise<ParsedModelCatalog> => {
     const credential = await auth.acquireValidCredential(
@@ -742,6 +843,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (!stopped) {
       catalog.setCatalog(parsed.models, 'upstream', parsed.defaultModelId)
       adapterHandle?.invalidate()
+      catalogScheduleState = recordCatalogRefreshSuccess(catalogScheduleState)
+      rescheduleCatalogRefresh()
     }
     return parsed
   }
@@ -761,16 +864,26 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     catalog,
     poolStore,
     accountMode: () => current().accountMode,
+    poolStrategy: () => current().poolStrategy,
     poolExcludedAccountIds: () => current().poolExcludedAccountIds,
     poolCreditFloor: () => current().poolCreditFloor,
     showTurnPoints: () => current().showTurnPoints,
-    fetchSessionPoints: (cred, sessionId) => {
+    fetchTurnPoints: (cred, ids) => {
       const origin = current().origin
-      return fetchSessionPointsConsumed(
-        cred,
-        sessionId,
-        origin === undefined ? {} : { origin },
-      )
+      return fetchTurnPointsConsumed(cred, ids, origin === undefined ? {} : { origin })
+    },
+    onTurnFinished: (cred, accountId) => {
+      invalidatePointsCache(store, accountId)
+      const origin = current().origin
+      void fetchPointsBalance(cred, {
+        ...(origin === undefined ? {} : { origin }),
+        timeoutMs: 5_000,
+      })
+        .then(async bal => {
+          updatePointsCache(store, accountId, bal)
+          await poolStore.recordPoints(accountId, bal).catch(() => undefined)
+        })
+        .catch(() => undefined)
     },
     defaultThinkingLevel: () => {
       const level = current().defaultThinkingLevel
@@ -781,6 +894,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
 
   ctx.effect(() => () => {
     stopped = true
+    clearCatalogRefreshTimer()
     auth.dispose()
     void shim.close()
     void (async () => {
@@ -1106,6 +1220,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
 
     syncWebSearch()
     syncImageTool()
+    rescheduleCatalogRefresh()
   }
 
   syncLiveConfig()
@@ -1172,6 +1287,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       includeHiddenModels: () => current().includeHiddenModels,
       enabledModelIds: () => current().enabledModelIds,
       accountMode: () => current().accountMode,
+      poolStrategy: () => current().poolStrategy,
       poolExcludedAccountIds: () => current().poolExcludedAccountIds,
       poolTargetModelId: () => current().poolTargetModelId || undefined,
       poolCreditFloor: () => current().poolCreditFloor,
@@ -1184,6 +1300,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           showCreditsInMainUi: s.showCreditsInMainUi,
           creditPosition: s.creditPosition,
           showTurnPoints: s.showTurnPoints,
+          catalogRefreshHours: s.catalogRefreshHours,
         }
       },
       origin: () => current().origin,

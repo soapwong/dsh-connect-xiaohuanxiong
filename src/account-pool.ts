@@ -10,6 +10,7 @@ import type {
   XiaohuanxiongPointsBalance,
   XiaohuanxiongPoolExclusionReason,
   XiaohuanxiongPoolProbeView,
+  XiaohuanxiongPoolStrategy,
 } from './status-paths.ts'
 import { isCredentialExpired, type XiaohuanxiongCredential } from './store.ts'
 
@@ -157,13 +158,21 @@ export function exclusionOf(
 /**
  * Rank pool members deterministically:
  * - Eligible members come before excluded members.
- * - Sticky on `lastRoutedAccountId` while healthy so Xiaohuanxiong prompt cache stays warm.
- * - Otherwise prefer `ok` over untested, and higher `availablePoints` first.
+ * - Under `'daily-first'` (default):
+ *   - Eligible members with `dailyPoints > 0` always outrank members with `dailyPoints === 0` or unknown points.
+ *   - Within the `dailyPoints > 0` tier: stay sticky on `lastRoutedAccountId` while it still has daily points;
+ *     once its `dailyPoints` reaches `0`, automatically rotate to the next eligible member with `dailyPoints > 0`
+ *     (preferring `ok` over untested, then highest `dailyPoints`, then highest `availablePoints`).
+ *   - When no eligible member has `dailyPoints > 0`, fall back to sticky `lastRoutedAccountId`, then `ok` over
+ *     untested, then highest `availablePoints`.
+ * - Under `'sticky-balance'`:
+ *   - Sticky on `lastRoutedAccountId` while healthy, then `ok` over untested, then highest `availablePoints`.
  */
 export function rankPool(
   members: readonly PoolMemberInput[],
   options: {
     modelId?: string | undefined
+    strategy?: XiaohuanxiongPoolStrategy | undefined
     creditFloor?: number | undefined
     lastRoutedAccountId?: string | undefined
     nowMs?: number | undefined
@@ -171,6 +180,7 @@ export function rankPool(
 ): RankedPoolMember[] {
   const nowMs = options.nowMs ?? Date.now()
   const creditFloor = options.creditFloor ?? 0
+  const strategy: XiaohuanxiongPoolStrategy = options.strategy ?? 'daily-first'
 
   const annotated: RankedPoolMember[] = members.map(m => {
     const res = exclusionOf(m, options.modelId, creditFloor, nowMs)
@@ -185,20 +195,49 @@ export function rankPool(
   return annotated.sort((a, b) => {
     if (a.eligible !== b.eligible) return a.eligible ? -1 : 1
     if (a.eligible && b.eligible) {
-      if (options.lastRoutedAccountId !== undefined) {
-        if (a.accountId === options.lastRoutedAccountId && b.accountId !== options.lastRoutedAccountId) {
-          return -1
+      if (strategy === 'daily-first') {
+        const aHasDaily = a.points !== undefined && a.points.dailyPoints > 0 ? 1 : 0
+        const bHasDaily = b.points !== undefined && b.points.dailyPoints > 0 ? 1 : 0
+        if (aHasDaily !== bHasDaily) return bHasDaily - aHasDaily
+
+        if (options.lastRoutedAccountId !== undefined) {
+          if (a.accountId === options.lastRoutedAccountId && b.accountId !== options.lastRoutedAccountId) {
+            return -1
+          }
+          if (b.accountId === options.lastRoutedAccountId && a.accountId !== options.lastRoutedAccountId) {
+            return 1
+          }
         }
-        if (b.accountId === options.lastRoutedAccountId && a.accountId !== options.lastRoutedAccountId) {
-          return 1
+
+        const aOk = a.probe?.outcome === 'ok' ? 1 : 0
+        const bOk = b.probe?.outcome === 'ok' ? 1 : 0
+        if (aOk !== bOk) return bOk - aOk
+
+        if (aHasDaily === 1 && bHasDaily === 1) {
+          const aDaily = a.points!.dailyPoints
+          const bDaily = b.points!.dailyPoints
+          if (aDaily !== bDaily) return bDaily - aDaily
         }
+
+        const aPts = a.points?.availablePoints ?? -1
+        const bPts = b.points?.availablePoints ?? -1
+        if (aPts !== bPts) return bPts - aPts
+      } else {
+        if (options.lastRoutedAccountId !== undefined) {
+          if (a.accountId === options.lastRoutedAccountId && b.accountId !== options.lastRoutedAccountId) {
+            return -1
+          }
+          if (b.accountId === options.lastRoutedAccountId && a.accountId !== options.lastRoutedAccountId) {
+            return 1
+          }
+        }
+        const aOk = a.probe?.outcome === 'ok' ? 1 : 0
+        const bOk = b.probe?.outcome === 'ok' ? 1 : 0
+        if (aOk !== bOk) return bOk - aOk
+        const aPts = a.points?.availablePoints ?? -1
+        const bPts = b.points?.availablePoints ?? -1
+        if (aPts !== bPts) return bPts - aPts
       }
-      const aOk = a.probe?.outcome === 'ok' ? 1 : 0
-      const bOk = b.probe?.outcome === 'ok' ? 1 : 0
-      if (aOk !== bOk) return bOk - aOk
-      const aPts = a.points?.availablePoints ?? -1
-      const bPts = b.points?.availablePoints ?? -1
-      if (aPts !== bPts) return bPts - aPts
     }
     return a.accountId.localeCompare(b.accountId)
   })
@@ -208,6 +247,7 @@ export function orderedFailoverCandidates(
   members: readonly PoolMemberInput[],
   options: {
     modelId?: string | undefined
+    strategy?: XiaohuanxiongPoolStrategy | undefined
     creditFloor?: number | undefined
     lastRoutedAccountId?: string | undefined
     nowMs?: number | undefined

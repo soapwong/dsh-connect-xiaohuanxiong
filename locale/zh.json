@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "dsh-connect-xiaohuanxiong",
-    "description": "将商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）模型接入 DeepSeek Harness（dsh）：支持多账号池与自动故障转移、只读积分余额与输入框浮层、模型倍率/限时折扣标签与识图开关、小浣熊原生联网搜索与生图工具。"
+    "description": "将商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）模型接入 DeepSeek Harness（dsh）：支持每日免费积分优先的多账号池与自动故障转移、本机桌面端多账号静默捕获、定时模型目录刷新、只读积分与账单总览、模型倍率/折扣徽章与识图开关，以及原生联网搜索与生图工具。"
   }
 }

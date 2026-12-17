@@ -19,6 +19,7 @@ import {
   type XiaohuanxiongAccountMode,
   type XiaohuanxiongPoolExclusionReason,
   type XiaohuanxiongPoolProbeView,
+  type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongWebModel,
   type XiaohuanxiongWebPool,
   type XiaohuanxiongWebStatus,
@@ -239,10 +240,19 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
     pool.probeModelIsFree === true
   const canRunBatchTest = hasExplicitModel || hasAutoFreeModel
 
+  const strategy: XiaohuanxiongPoolStrategy = pool.strategy ?? 'daily-first'
+
   const handleModeChange = async (mode: XiaohuanxiongAccountMode): Promise<void> => {
     if (!writable) return
     setNotice(null)
     await writeSettingField(settingsScope, 'accountMode', mode)
+    await onStatusUpdate()
+  }
+
+  const handleStrategyChange = async (next: XiaohuanxiongPoolStrategy): Promise<void> => {
+    if (!writable) return
+    setNotice(null)
+    await writeSettingField(settingsScope, 'poolStrategy', next)
     await onStatusUpdate()
   }
 
@@ -410,6 +420,43 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
         t('pool.modePool'),
       ),
     ),
+    // Pool strategy selector (`daily-first` vs `sticky-balance`)
+    h(
+      'div',
+      { style: { ...STYLES['controlRow'], marginBottom: '4px' } },
+      h('span', { style: { fontWeight: 600 } }, `${t('pool.strategyLabel')}:`),
+      h(
+        'label',
+        { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: writable ? 'pointer' : 'default' } },
+        h('input', {
+          type: 'radio',
+          name: 'dsm-xhx-pool-strategy',
+          value: 'daily-first',
+          checked: strategy === 'daily-first',
+          disabled: !writable || busy,
+          onChange: () => void handleStrategyChange('daily-first'),
+        }),
+        t('pool.strategyDailyFirst'),
+      ),
+      h(
+        'label',
+        { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: writable ? 'pointer' : 'default' } },
+        h('input', {
+          type: 'radio',
+          name: 'dsm-xhx-pool-strategy',
+          value: 'sticky-balance',
+          checked: strategy === 'sticky-balance',
+          disabled: !writable || busy,
+          onChange: () => void handleStrategyChange('sticky-balance'),
+        }),
+        t('pool.strategyStickyBalance'),
+      ),
+    ),
+    h(
+      'div',
+      { style: { fontSize: '11px', opacity: 0.74, marginBottom: '10px' } },
+      t('pool.strategyHint'),
+    ),
     // Credit floor & probe model controls
     h(
       'div',
@@ -571,8 +618,21 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
                 ),
                 h(
                   'td',
-                  { style: { ...STYLES['td'], fontVariantNumeric: 'tabular-nums' } },
-                  formatPointsCount(member.points?.availablePoints),
+                  {
+                    style: { ...STYLES['td'], fontVariantNumeric: 'tabular-nums' },
+                    title:
+                      member.points === undefined
+                        ? undefined
+                        : `${t('points.daily')}: ${formatPointsCount(member.points.dailyPoints)} · ${t('points.reward')}: ${formatPointsCount(member.points.rewardPoints)}`,
+                  },
+                  h('div', null, formatPointsCount(member.points?.availablePoints)),
+                  member.points !== undefined
+                    ? h(
+                        'div',
+                        { style: { opacity: 0.72, fontSize: '11px' } },
+                        `${t('points.daily')}: ${formatPointsCount(member.points.dailyPoints)}`,
+                      )
+                    : null,
                 ),
                 h(
                   'td',

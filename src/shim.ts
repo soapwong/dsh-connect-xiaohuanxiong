@@ -20,7 +20,10 @@ import {
 import type { RaccoonThinkingLevel, XiaohuanxiongCatalog } from './catalog.ts'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import { outcomeOfFailure } from './probe.ts'
-import type { XiaohuanxiongAccountMode } from './status-paths.ts'
+import type {
+  XiaohuanxiongAccountMode,
+  XiaohuanxiongPoolStrategy,
+} from './status-paths.ts'
 import { redactSecrets, xiaohuanxiongAccountId, type XiaohuanxiongCredential } from './store.ts'
 import { recordXiaohuanxiongPoints, XIAOHUANXIONG_POINTS_HEADER } from './turn-credit-capture.ts'
 import {
@@ -49,11 +52,18 @@ export interface XiaohuanxiongShimOptions {
   catalog: XiaohuanxiongCatalog
   poolStore?: XiaohuanxiongPoolStore
   accountMode?: () => XiaohuanxiongAccountMode
+  poolStrategy?: () => XiaohuanxiongPoolStrategy
+  /** @deprecated Vault `activeAccountId` is the sole runtime source of truth. */
   activeAccountId?: () => string | undefined
   poolExcludedAccountIds?: () => readonly string[]
   poolCreditFloor?: () => number
   showTurnPoints?: () => boolean
+  fetchTurnPoints?: (
+    cred: XiaohuanxiongCredential,
+    ids: { sessionId: string; turnId: string },
+  ) => Promise<number | null>
   fetchSessionPoints?: (cred: XiaohuanxiongCredential, sessionId: string) => Promise<number | null>
+  onTurnFinished?: (cred: XiaohuanxiongCredential, accountId: string) => void | Promise<void>
   defaultThinkingLevel?: () => RaccoonThinkingLevel | undefined
   logger?: ShimLogger
 }
@@ -761,14 +771,14 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
           prepared.hasTools || prepared.modelId.toLowerCase().includes('sensenova')
 
         const mode = options.accountMode?.() ?? 'manual'
-        const activeAccountId = options.activeAccountId?.()
+        const poolStrategy = options.poolStrategy?.()
         const poolExcludedAccountIds = options.poolExcludedAccountIds?.()
         const poolCreditFloor = options.poolCreditFloor?.()
         const candidates = options.auth.resolveRoutingCandidates
           ? await options.auth.resolveRoutingCandidates({
               modelId: prepared.modelId,
               accountMode: mode,
-              ...(activeAccountId === undefined ? {} : { activeAccountId }),
+              ...(poolStrategy === undefined ? {} : { poolStrategy }),
               ...(poolExcludedAccountIds === undefined ? {} : { poolExcludedAccountIds }),
               ...(poolCreditFloor === undefined ? {} : { poolCreditFloor }),
               ...(options.poolStore === undefined ? {} : { poolStore: options.poolStore }),
@@ -878,16 +888,23 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
 
         const captureTurnPoints = async (): Promise<void> => {
           const reqId = req.headers[XIAOHUANXIONG_POINTS_HEADER]
-          if (
-            reqId !== undefined &&
-            options.showTurnPoints?.() === true &&
-            options.fetchSessionPoints !== undefined
-          ) {
-            const pts = await options.fetchSessionPoints(credential, sessionId).catch(() => null)
+          if (reqId !== undefined && options.showTurnPoints?.() === true) {
+            const pts =
+              options.fetchTurnPoints !== undefined
+                ? await options.fetchTurnPoints(credential, { sessionId, turnId }).catch(() => null)
+                : options.fetchSessionPoints !== undefined
+                  ? await options.fetchSessionPoints(credential, sessionId).catch(() => null)
+                  : null
             if (pts !== null) {
               recordXiaohuanxiongPoints(reqId, pts)
             }
           }
+        }
+
+        const notifyTurnFinished = (): void => {
+          if (options.onTurnFinished === undefined) return
+          const aid = credential.accountId ?? xiaohuanxiongAccountId(credential)
+          void Promise.resolve(options.onTurnFinished(credential, aid)).catch(() => undefined)
         }
 
         if (prepared.wantsStream) {
@@ -907,6 +924,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
             writeJsonCompletionAsSse(upstreamRes.payload, res, prepared.modelId, recoverPseudoTools)
           }
           await captureTurnPoints()
+          notifyTurnFinished()
           if (!res.writableEnded) res.end()
           return
         }
@@ -943,6 +961,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
             }
           }
           await captureTurnPoints()
+          notifyTurnFinished()
           writeJson(res, 200, payload)
           return
         }
@@ -953,6 +972,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
           recoverPseudoTools,
         )
         await captureTurnPoints()
+        notifyTurnFinished()
         writeJson(res, 200, collected)
       } catch (error: unknown) {
         if ((error as { name?: string } | null)?.name === 'AbortError' || res.headersSent) {

@@ -16,6 +16,7 @@ import type {
   XiaohuanxiongLoginPollResponse,
   XiaohuanxiongLoginStartResponse,
   XiaohuanxiongOrgInfo,
+  XiaohuanxiongPoolStrategy,
 } from './status-paths.ts'
 import { orderedFailoverCandidates, type PoolMemberInput } from './account-pool.ts'
 import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
@@ -781,12 +782,14 @@ export class XiaohuanxiongAuthManager {
 
   /**
    * Resolve ordered candidate credentials for an upstream chat request:
-   * - In `'manual'` mode: returns only the selected/active account (never fails over silently).
+   * - In `'manual'` mode: returns only Vault's active account (never fails over silently).
    * - In `'pool'` mode: returns all eligible pool accounts ordered by `rankPool`.
    */
   async resolveRoutingCandidates(options: {
     modelId?: string
     accountMode?: XiaohuanxiongAccountMode
+    poolStrategy?: XiaohuanxiongPoolStrategy
+    /** @deprecated Vault `activeAccountId` is the sole runtime source of truth. */
     activeAccountId?: string
     poolExcludedAccountIds?: readonly string[]
     poolCreditFloor?: number
@@ -794,9 +797,7 @@ export class XiaohuanxiongAuthManager {
   } = {}): Promise<XiaohuanxiongCredential[]> {
     const mode = options.accountMode ?? 'manual'
     if (mode === 'manual') {
-      const cred = await this.acquireValidCredential(
-        options.activeAccountId ? { accountId: options.activeAccountId } : {},
-      )
+      const cred = await this.acquireValidCredential()
       return [cred]
     }
 
@@ -823,14 +824,13 @@ export class XiaohuanxiongAuthManager {
 
     const ranked = orderedFailoverCandidates(memberInputs, {
       modelId: options.modelId,
+      strategy: options.poolStrategy ?? 'daily-first',
       creditFloor: options.poolCreditFloor ?? 0,
-      lastRoutedAccountId: poolState?.lastRoutedAccountId ?? options.activeAccountId ?? listed.activeAccountId,
+      lastRoutedAccountId: poolState?.lastRoutedAccountId ?? listed.activeAccountId,
     })
 
     if (ranked.length === 0) {
-      const fallback = await this.acquireValidCredential(
-        options.activeAccountId ? { accountId: options.activeAccountId } : {},
-      )
+      const fallback = await this.acquireValidCredential()
       return [fallback]
     }
 

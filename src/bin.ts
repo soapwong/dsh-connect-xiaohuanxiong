@@ -609,6 +609,7 @@ async function runAccounts(args: readonly string[], io: CliIo): Promise<number> 
     io.stdout(
       `${JSON.stringify({
         ok: true,
+        poolStrategy: 'daily-first',
         ...(effective.activeAccountId === undefined
           ? {}
           : { activeAccountId: effective.activeAccountId }),
@@ -619,11 +620,14 @@ async function runAccounts(args: readonly string[], io: CliIo): Promise<number> 
   } else if (summaries.length === 0) {
     io.stdout('No Xiaohuanxiong accounts found. Run `login` to authenticate.\n')
   } else {
-    io.stdout(`Xiaohuanxiong accounts (${summaries.length}):\n`)
+    io.stdout(`Xiaohuanxiong accounts (${summaries.length}, poolStrategy=daily-first):\n`)
     for (const acc of summaries) {
       const marker = acc.isActive ? '*' : ' '
       const org = acc.orgName ? `${acc.officeIdentity} (${acc.orgName})` : acc.officeIdentity
-      const pts = acc.points !== undefined ? `, points=${acc.points.availablePoints}` : ''
+      const pts =
+        acc.points !== undefined
+          ? `, points=${acc.points.availablePoints} (daily=${acc.points.dailyPoints})`
+          : ''
       const probe = acc.probe !== undefined ? `, probe=${acc.probe.outcome}` : ''
       io.stdout(
         `  ${marker} ${acc.accountId}  ${acc.userName ?? acc.userId ?? '-'}  [${org}]  source=${acc.source}${pts}${probe}\n`,
@@ -896,6 +900,7 @@ async function runPool(args: readonly string[], io: CliIo): Promise<number> {
       io.stdout(
         `${JSON.stringify({
           ok: true,
+          poolStrategy: 'daily-first',
           modelId: targetModelId,
           isFree: resolved.isFree,
           results,
@@ -903,12 +908,15 @@ async function runPool(args: readonly string[], io: CliIo): Promise<number> {
       )
     } else {
       io.stdout(
-        `Pool test (${targetModelId}${resolved.isFree ? ', free' : ''}) — ${results.length} accounts:\n`,
+        `Pool test (${targetModelId}${resolved.isFree ? ', free' : ''}, strategy=daily-first) — ${results.length} accounts:\n`,
       )
       for (const r of results) {
         const latency = r.probe.latencyMs !== undefined ? `${r.probe.latencyMs}ms` : '-'
         const tps = r.probe.tps !== undefined ? `, ${r.probe.tps} tok/s` : ''
-        const pts = r.points !== undefined ? `, points=${r.points.availablePoints}` : ''
+        const pts =
+          r.points !== undefined
+            ? `, points=${r.points.availablePoints} (daily=${r.points.dailyPoints})`
+            : ''
         const err = r.probe.message ? ` — ${r.probe.message}` : ''
         io.stdout(`  ${r.accountId}: ${r.probe.outcome} (${latency}${tps}${pts})${err}\n`)
       }

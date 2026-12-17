@@ -14,6 +14,7 @@ import {
   fetchPointsBalance,
   fetchPointsBills,
   fetchSessionPointsConsumed,
+  fetchTurnPointsConsumed,
 } from '../src/points.ts'
 import type { XiaohuanxiongCredential } from '../src/store.ts'
 import { measureTps } from '../src/tps.ts'
@@ -168,6 +169,126 @@ describe('points APIs, TPS measurement, turn-point ALS capture, context rescue &
       new Response(JSON.stringify({ code: 200003, message: 'unauthorized' }), { status: 200 })
     await expect(fetchPointsBalance(cred, { fetcher: failFetch })).rejects.toThrow(/200003/)
     await expect(fetchPointsBills(cred, {}, { fetcher: failFetch })).rejects.toThrow(/200003/)
+  })
+
+  it('fetchTurnPointsConsumed prefers positive session points and falls back to matching bills biz_id', async () => {
+    const cred = makeCred('personal')
+    let billsCalled = 0
+
+    // 1. Session points returns > 0 -> returns directly without querying bills
+    const sessionHitFetch: typeof globalThis.fetch = async input => {
+      const url = String(input)
+      if (url.includes('/points-consumed')) {
+        return new Response(JSON.stringify({ code: 0, data: { total_points_consumed: 24 } }), {
+          status: 200,
+        })
+      }
+      if (url.includes('/points/v2/bills')) {
+        billsCalled += 1
+      }
+      return new Response('unexpected', { status: 500 })
+    }
+    expect(
+      await fetchTurnPointsConsumed(
+        cred,
+        { sessionId: 'dsh-sess-1', turnId: 'turn-1' },
+        { fetcher: sessionHitFetch },
+      ),
+    ).toBe(24)
+    expect(billsCalled).toBe(0)
+
+    // 2. Session points returns 0 -> falls back to bills and matches biz_id containing turnId (negative points only)
+    const billFallbackFetch: typeof globalThis.fetch = async input => {
+      const url = String(input)
+      if (url.includes('/points-consumed')) {
+        return new Response(JSON.stringify({ code: 0, data: { total_points_consumed: 0 } }), {
+          status: 200,
+        })
+      }
+      if (url.includes('/points/v2/bills')) {
+        expect(url).toContain('paging.limit=5')
+        expect(url).toContain('type=all')
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                {
+                  bill_id: 'b-grant',
+                  event_name: '每日签到',
+                  points: 100,
+                  created_at: '2026-12-17T08:01:00Z',
+                  biz_id: 'turn-abc',
+                },
+                {
+                  bill_id: 'b-turn',
+                  event_name: '模型对话消耗',
+                  points: -17,
+                  created_at: '2026-12-17T08:00:00Z',
+                  biz_id: 'chat:dsh-sess-2:turn-abc',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('unexpected', { status: 404 })
+    }
+    expect(
+      await fetchTurnPointsConsumed(
+        cred,
+        { sessionId: 'dsh-sess-2', turnId: 'turn-abc' },
+        { fetcher: billFallbackFetch },
+      ),
+    ).toBe(17)
+
+    // 3. Session points fails (500) -> falls back to bills matching sessionId
+    const sessionFailBillHit: typeof globalThis.fetch = async input => {
+      const url = String(input)
+      if (url.includes('/points-consumed')) {
+        return new Response('error', { status: 500 })
+      }
+      if (url.includes('/points/v2/bills')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                {
+                  bill_id: 'b-sess',
+                  event_name: '模型对话消耗',
+                  points: -9,
+                  created_at: '2026-12-17T08:00:00Z',
+                  biz_id: 'dsh-sess-3',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('unexpected', { status: 404 })
+    }
+    expect(
+      await fetchTurnPointsConsumed(
+        cred,
+        { sessionId: 'dsh-sess-3', turnId: 'turn-nomatch' },
+        { fetcher: sessionFailBillHit },
+      ),
+    ).toBe(9)
+
+    // 4. Both fail -> fails soft to null
+    const bothFailFetch: typeof globalThis.fetch = async () => {
+      throw new Error('network down')
+    }
+    expect(
+      await fetchTurnPointsConsumed(
+        cred,
+        { sessionId: 'dsh-sess-4', turnId: 'turn-4' },
+        { fetcher: bothFailFetch },
+      ),
+    ).toBeNull()
   })
 
   it('measureTps computes tokens/sec anchored at firstTokenAtMs (or startedAtMs) and rejects invalid samples', () => {
