@@ -193,7 +193,8 @@ dsh plugin exec dsh-connect-xiaohuanxiong logout
   https://xiaohuanxiong.com/api/web/llm/v2/chat/completions
 ```
 
-- **每日积分领取为手动操作**：商汤小浣熊每日签到接口（`/api/web/points/v2/daily-claim`）受人机验证码（CAPTCHA）保护。本插件的积分模块严格保持**只读**，绝不自动化领取或绕过验证码；如需每日领取积分，请直接访问 [xiaohuanxiong.com](https://xiaohuanxiong.com)。
+- **每日积分领取为半自动引导**：商汤小浣熊每日签到接口（`/api/web/points/v2/daily-claim`）受人机验证码（CAPTCHA）保护，因此本插件不会自动化破解或绕过验证码。当检测到当日 `dailyPoints` 为 `0` 时，设置页与输入框积分浮层会高亮提示「今日免费积分待领取」并提供一键跳转 [xiaohuanxiong.com](https://xiaohuanxiong.com)；在浏览器完成人工验证并切回 DSH 窗口时，插件会自动节流刷新最新余额。
+- **DSH 版本兼容**：已在 **DeepSeek Harness `0.3.0-rc.2` ~ `0.3.0-rc.4`** 实测通过（`engines.dsh: ">=0.1.7-rc.1 <0.4.0-0"`）。
 - **零 Token 泄漏**：原始 `access_token` / `refresh_token` 仅存储于 `~/.dsh/xiaohuanxiong-vault/`，绝不写入 `settings`、日志、`/status` 响应或导入预览；`logout` 仅清理插件自有保险库，不会注销本机正在运行的商汤小浣熊桌面客户端。
 - **IAM 凭据有效期**：桌面端或 OAuth 签发的 IAM Token（`iss` 以 `/iam` 结尾）有效期通常为 30 天且无 refresh 接口；过期后可重新导入本机桌面端或扫码/浏览器登录续期。
 - **多插件共存设计**：模型选择器标签槽位优先级设为 `-109`（与 `dsh-connect-workbuddy` 的 `-105` 及 `qoder` 的 `-101` 错开），支持 `keyed` / `single` 宿主自动适配且绝不抢占 `shell.quota-notice`，可与其它 `dsh-connect-*` 插件同时安装在同一环境中。

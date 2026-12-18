@@ -2,6 +2,15 @@
 
 All notable changes to `dsh-connect-xiaohuanxiong` are documented in this file.
 
+## [0.1.4] - 2026-12-18
+
+### Added
+- **Daily Free Points Reminder & Settings Focus Refresh**:
+  - Highlighted when today's `dailyPoints === 0` in both the Settings card and the Composer points popover with a 1-click link to `https://xiaohuanxiong.com`.
+  - Added 15s-throttled window focus / visibility auto-refresh to the Settings card so returning to DSH after completing manual CAPTCHA sign-in on web immediately updates the balance.
+- **DSH `0.3.0-rc.4` Compatibility**:
+  - Verified full runtime and manifest compatibility (`engines.dsh: ">=0.1.7-rc.1 <0.4.0-0"`) on DeepSeek Harness `0.3.0-rc.4`.
+
 ## [0.1.3] - 2026-12-18
 
 ### Added

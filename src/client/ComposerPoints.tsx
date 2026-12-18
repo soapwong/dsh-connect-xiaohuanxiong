@@ -423,8 +423,14 @@ export function ComposerPoints(props: ComposerPointsProps): JSX.Element | null {
                   href: XIAOHUANXIONG_WEB_HOME_URL,
                   target: '_blank',
                   rel: 'noreferrer',
+                  style:
+                    activePoints?.dailyPoints === 0
+                      ? { fontWeight: 600, color: 'var(--dsw-alias-state-warn-primary, #d97706)' }
+                      : undefined,
                 },
-                t('composer.openWeb'),
+                activePoints?.dailyPoints === 0
+                  ? `${t('points.dailyClaimable')} · ${t('composer.openWeb')}`
+                  : t('composer.openWeb'),
               ),
             ),
           ),

@@ -2,7 +2,7 @@
   "name": "dsh-connect-xiaohuanxiong",
   "displayName": "DSH Connect Xiaohuanxiong",
   "description": "将商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）模型接入 DeepSeek Harness（dsh）：支持桌面端凭据自动识别、扫码/浏览器 OAuth 与手动 Token 多账号托管与账号池自动故障切换、积分与账单只读总览、模型倍率/折扣徽章与识图开关、小浣熊原生联网搜索与生图工具，以及本地回环 OpenAI 兼容桥接。",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "author": "soaphuang",
   "license": "MIT",
   "keywords": [

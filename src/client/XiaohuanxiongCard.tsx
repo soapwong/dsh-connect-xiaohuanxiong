@@ -323,6 +323,27 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
     void loadStatus()
   }, [loadStatus])
 
+  // Refresh points & status automatically when returning to the DSH window (15s throttled)
+  useEffect(() => {
+    if (!status?.account.signedIn || typeof window === 'undefined' || typeof document === 'undefined') {
+      return undefined
+    }
+    let lastFocusFetchMs = 0
+    const refreshOnReturn = (): void => {
+      if (document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastFocusFetchMs < 15_000) return
+      lastFocusFetchMs = now
+      void loadStatus()
+    }
+    window.addEventListener('focus', refreshOnReturn)
+    document.addEventListener('visibilitychange', refreshOnReturn)
+    return () => {
+      window.removeEventListener('focus', refreshOnReturn)
+      document.removeEventListener('visibilitychange', refreshOnReturn)
+    }
+  }, [status?.account.signedIn, loadStatus])
+
   // Poll active QR or Browser OAuth session every 2s
   useEffect(() => {
     if (loginFlow.kind !== 'qr' && loginFlow.kind !== 'browser') return
@@ -816,17 +837,34 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
             ),
             h(
               'div',
-              { style: { fontSize: '11px', opacity: 0.78, display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-              h('span', null, t('points.readonlyNote')),
+              {
+                style: {
+                  fontSize: '11px',
+                  opacity: 0.85,
+                  display: 'flex',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                },
+              },
+              status.points !== undefined && status.points.dailyPoints === 0
+                ? h('span', { style: STYLES['badgeWarn'] }, t('points.dailyClaimable'))
+                : null,
+              h('span', { style: { opacity: 0.85 } }, t('points.claimHint')),
               h(
                 'a',
                 {
                   href: XIAOHUANXIONG_WEB_HOME_URL,
                   target: '_blank',
                   rel: 'noreferrer',
-                  style: { color: 'inherit' },
+                  style:
+                    status.points !== undefined && status.points.dailyPoints === 0
+                      ? { ...STYLES['btnPrimary'], textDecoration: 'none', padding: '3px 9px', fontSize: '11px' }
+                      : { color: 'inherit' },
                 },
-                XIAOHUANXIONG_WEB_HOME_URL,
+                status.points !== undefined && status.points.dailyPoints === 0
+                  ? t('points.claimButton')
+                  : XIAOHUANXIONG_WEB_HOME_URL,
               ),
             ),
             // Collapsible recent bills
