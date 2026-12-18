@@ -1704,5 +1704,36 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
         ),
       ),
     ),
+
+    // 7. Quiet GitHub Star encouragement bar
+    h(
+      'div',
+      {
+        style: {
+          ...STYLES['card'],
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '10px',
+          flexWrap: 'wrap',
+          fontSize: '12px',
+        },
+      },
+      h('span', { style: { opacity: 0.82 } }, t('footer.starPrompt')),
+      h(
+        'a',
+        {
+          href: XIAOHUANXIONG_GITHUB_URL,
+          target: '_blank',
+          rel: 'noreferrer',
+          style: {
+            ...STYLES['btnSecondary'],
+            textDecoration: 'none',
+            fontWeight: 600,
+          },
+        },
+        t('footer.starButton'),
+      ),
+    ),
   )
 }

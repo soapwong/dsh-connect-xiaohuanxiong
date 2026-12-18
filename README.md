@@ -4,6 +4,7 @@
   <p>将 <strong>商汤小浣熊（SenseTime Xiaohuanxiong / Raccoon）</strong> 接入 <strong>DeepSeek Harness (<code>dsh</code>)</strong> 的模型与工具连接器插件</p>
   <p>Connects <strong>SenseTime Xiaohuanxiong (Raccoon)</strong> models, multi-account pool failover, read-only points overview, hosted web search, and image generation to <strong>DeepSeek Harness (<code>dsh</code>)</strong> via a local loopback OpenAI-compatible shim.</p>
   <p>
+    <a href="https://github.com/soapwong/dsh-connect-xiaohuanxiong"><img src="https://img.shields.io/github/stars/soapwong/dsh-connect-xiaohuanxiong?style=social" alt="GitHub Stars" /></a>
     <a href="https://github.com/soapwong/dsh-connect-xiaohuanxiong/releases/latest"><img src="https://img.shields.io/github/v/release/soapwong/dsh-connect-xiaohuanxiong?label=release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/dsh-%3E%3D0.1.7--rc.1%20%3C0.4.0--0-blue" alt="DSH Compatibility" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
@@ -223,6 +224,8 @@ pnpm run check:pii
 ```
 
 完整版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
+
+如果这个插件对你有帮助，欢迎给 [soapwong/dsh-connect-xiaohuanxiong](https://github.com/soapwong/dsh-connect-xiaohuanxiong) 点个 Star 支持一下。
 
 ## 开源协议
 

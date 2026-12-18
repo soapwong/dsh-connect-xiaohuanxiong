@@ -2,6 +2,11 @@
 
 All notable changes to `dsh-connect-xiaohuanxiong` are documented in this file.
 
+## [0.1.3] - 2026-12-18
+
+### Added
+- Added a subtle, non-intrusive GitHub Star link bar at the bottom of the Settings card (`XiaohuanxiongCard`) and a Star badge/note in `README.md`.
+
 ## [0.1.2] - 2026-12-17
 
 ### Added

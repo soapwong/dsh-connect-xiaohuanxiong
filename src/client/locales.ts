@@ -150,6 +150,8 @@ export const zh = {
   'turn.points': '本轮 {amount} 积分',
   'turn.pointsPartial': '本轮 ~{amount} 积分',
   'paths.title': '本机凭据扫描路径',
+  'footer.starPrompt': '觉得这个插件有帮助？欢迎给仓库点个 Star 支持：',
+  'footer.starButton': '★ 前往 GitHub 点 Star',
 } as const
 
 export type XiaohuanxiongSettingsKey = keyof typeof zh
@@ -309,4 +311,6 @@ export const en: Readonly<Record<XiaohuanxiongSettingsKey, string>> = {
   'turn.points': '{amount} pts',
   'turn.pointsPartial': '~{amount} pts',
   'paths.title': 'Desktop Credential Discovery Paths',
+  'footer.starPrompt': 'Find this plugin helpful? Consider starring the repo:',
+  'footer.starButton': '★ Star on GitHub',
 }
