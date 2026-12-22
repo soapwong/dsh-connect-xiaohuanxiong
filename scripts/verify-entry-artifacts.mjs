@@ -135,5 +135,22 @@ if (existsSync(binEntry)) {
   console.log(`CLI peer-isolation ok (${modules.length} module(s) reachable from lib/bin.js, 0 bare specifiers).`)
 }
 
+const clientEntry = join(target, 'lib', 'client.js')
+if (existsSync(clientEntry)) {
+  const source = readFileSync(clientEntry, 'utf8')
+  const escapedId = manifest.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const headerRe = new RegExp(
+    `window\\.__ModuleLoader__\\.load\\(\\s*\\{\\s*id:\\s*["']${escapedId}["'],\\s*factory:\\s*\\(require\\)\\s*=>\\s*\\{`,
+  )
+  const footerRe = /return\s+module\.exports;\s*\}\s*\}\s*\);?\s*$/
+  if (!headerRe.test(source) || !footerRe.test(source)) {
+    console.error('Client bundle wrapper check FAILED for lib/client.js:')
+    console.error(`  Expected window.__ModuleLoader__.load({ id: "${manifest.name}", factory: (require) => { ... return module.exports; } });`)
+    console.error('  Fix: restore the __ModuleLoader__ banner/footer in tsdown.config.ts.')
+    process.exit(1)
+  }
+  console.log(`Client bundle wrapper ok (lib/client.js uses __ModuleLoader__.load for "${manifest.name}").`)
+}
+
 console.log(`${entries.length} declared artifact(s) present.`)
 process.exit(0)

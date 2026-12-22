@@ -51,10 +51,11 @@
     "prepack": "npm run build && node scripts/check-pii.mjs",
     "build": "tsdown && node scripts/verify-entry-artifacts.mjs",
     "verify:entries": "node scripts/verify-entry-artifacts.mjs",
+    "check:invariants": "node scripts/check-invariants.mjs",
     "check:pii": "node scripts/check-pii.mjs",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
-    "check": "npm run typecheck && npm run build && npm run check:pii && npm test"
+    "check": "npm run typecheck && npm run build && npm run check:invariants && npm run check:pii && npm test"
   },
   "dsh": {
     "bundle": {
