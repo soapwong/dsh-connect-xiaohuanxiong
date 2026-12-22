@@ -7,4 +7,4 @@ declare const __DSH_XIAOHUANXIONG_VERSION__: string
 export const XIAOHUANXIONG_CONNECT_VERSION: string =
   typeof __DSH_XIAOHUANXIONG_VERSION__ === 'string' && __DSH_XIAOHUANXIONG_VERSION__ !== ''
     ? __DSH_XIAOHUANXIONG_VERSION__
-    : '0.1.0'
+    : '0.0.0-dev'

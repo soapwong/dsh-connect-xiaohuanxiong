@@ -1,7 +1,11 @@
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineConfig } from 'vitest/config'
+
+const PACKAGE_VERSION = JSON.parse(
+  readFileSync(new URL('./package.json', import.meta.url), 'utf8'),
+).version as string
 
 const isolatedHome = mkdtempSync(join(tmpdir(), 'dsh-connect-xiaohuanxiong-test-'))
 
@@ -22,6 +26,9 @@ const isolatedEnv = {
 }
 
 export default defineConfig({
+  define: {
+    __DSH_XIAOHUANXIONG_VERSION__: JSON.stringify(PACKAGE_VERSION),
+  },
   test: {
     setupFiles: ['./tests/setup-per-file-home.ts'],
     include: ['tests/**/*.spec.ts', 'tests/**/*.spec.tsx'],

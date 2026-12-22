@@ -13,6 +13,7 @@ import {
   type FetchLike,
 } from './auth.ts'
 import { redactSecrets, xiaohuanxiongAccountId, type XiaohuanxiongCredential } from './store.ts'
+import { XIAOHUANXIONG_CONNECT_VERSION } from './version.ts'
 
 export const XIAOHUANXIONG_SEARCH_PROVIDER_ID = 'dsh-connect-xiaohuanxiong-search'
 export const XIAOHUANXIONG_SEARCH_PROVIDER_TITLE = '商汤小浣熊联网搜索 (Xiaohuanxiong)'
@@ -221,7 +222,10 @@ export function createXiaohuanxiongSearchProvider(
         params: {
           protocolVersion: '2025-03-26',
           capabilities: {},
-          clientInfo: { name: 'dsh-connect-xiaohuanxiong', version: '0.1.1' },
+          clientInfo: {
+            name: 'dsh-connect-xiaohuanxiong',
+            version: XIAOHUANXIONG_CONNECT_VERSION,
+          },
         },
       }),
       signal: signal ?? AbortSignal.timeout(15_000),

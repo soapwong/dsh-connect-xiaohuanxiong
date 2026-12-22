@@ -1,8 +1,10 @@
+import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { XiaohuanxiongCredential } from '../src/store.ts'
+import { XIAOHUANXIONG_CONNECT_VERSION } from '../src/version.ts'
 import {
   createXiaohuanxiongSearchProvider,
   parseMcpWebSearchResult,
@@ -70,6 +72,12 @@ describe('Xiaohuanxiong MCP web search provider & web.searchProvider takeover/re
       methodsCalled.push(body.method)
 
       if (body.method === 'initialize') {
+        const pkgVersion = JSON.parse(
+          readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+        ).version as string
+        const clientInfo = body.params?.['clientInfo'] as { version?: string } | undefined
+        expect(clientInfo?.version).toBe(XIAOHUANXIONG_CONNECT_VERSION)
+        expect(clientInfo?.version).toBe(pkgVersion)
         return new Response(
           JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
           {
