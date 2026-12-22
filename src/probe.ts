@@ -4,17 +4,24 @@
 
 import { type FetchLike, XIAOHUANXIONG_DEFAULT_ORIGIN } from './auth.ts'
 import { FALLBACK_XIAOHUANXIONG_MODELS } from './catalog.ts'
-import type { XiaohuanxiongPoolProbeView, XiaohuanxiongProbeOutcome } from './status-paths.ts'
+import type {
+  XiaohuanxiongPoolProbeView,
+  XiaohuanxiongProbeOutcome,
+  XiaohuanxiongRateLimitScope,
+} from './status-paths.ts'
 import { redactSecrets, type XiaohuanxiongCredential } from './store.ts'
 import { measureTps } from './tps.ts'
 import {
   buildUpstreamHeaders,
   classifyUpstreamFailure,
+  parseUpstreamRetryAfterMs,
   XIAOHUANXIONG_LLM_V2_PATH,
 } from './upstream.ts'
 
 export const TRANSPORT_COOLDOWN_MS = 60_000
 export const RATE_LIMIT_DEFAULT_COOLDOWN_MS = 90_000
+export const RATE_LIMIT_BACKOFF_LADDER_MS = [90_000, 180_000, 360_000, 600_000] as const
+export const RATE_LIMIT_JITTER_RATIO = 0.15
 export const OUT_OF_CREDIT_COOLDOWN_MS = 10 * 60_000
 export const AUTH_COOLDOWN_MS = 30 * 60_000
 export const MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 60_000
@@ -43,10 +50,16 @@ export function outcomeOfFailure(input: {
   message: string
   retryAfterMs?: number | undefined
   nowMs?: number | undefined
+  prevProbe?: XiaohuanxiongPoolProbeView | undefined
+  rateLimitScope?: XiaohuanxiongRateLimitScope | undefined
+  progressiveBackoff?: boolean | undefined
+  jitterRandom?: (() => number) | undefined
 }): {
-  outcome: XiaohuanxiongProbeOutcome
+  outcome?: XiaohuanxiongProbeOutcome
   retryAtMs?: number
   message: string
+  consecutiveRateLimits?: number
+  rateLimitScope?: XiaohuanxiongRateLimitScope
 } {
   const nowMs = input.nowMs ?? Date.now()
   const fakeBody: Record<string, unknown> = {
@@ -54,7 +67,22 @@ export function outcomeOfFailure(input: {
     ...(input.bizCode === undefined ? {} : { code: input.bizCode }),
     ...(input.code === undefined ? {} : { error: { code: input.code, message: input.message } }),
   }
-  const classified = classifyUpstreamFailure(input.status, fakeBody, input.message)
+  const classified = classifyUpstreamFailure(input.status, fakeBody, input.message, undefined, input.retryAfterMs)
+
+  // Never poison account pool health on caller-side context overflow or non-model 4xx client errors.
+  if (classified.kind === 'context_length') {
+    return {
+      message: redactSecrets(classified.message),
+    }
+  }
+  if (
+    classified.kind === 'invalid_request' &&
+    !/model|not found|unsupported|unavailable/iu.test(classified.message)
+  ) {
+    return {
+      message: redactSecrets(classified.message),
+    }
+  }
 
   let outcome: XiaohuanxiongProbeOutcome
   if (classified.kind === 'auth') {
@@ -72,15 +100,40 @@ export function outcomeOfFailure(input: {
     outcome = 'transport-error'
   }
 
+  let consecutiveRateLimits: number | undefined
+  let rateLimitScope: XiaohuanxiongRateLimitScope | undefined
+  let baseDelayMs = cooldownMsForOutcome(outcome)
+
+  if (outcome === 'rate-limited') {
+    const prevCount =
+      input.prevProbe?.outcome === 'rate-limited'
+        ? Math.max(1, input.prevProbe.consecutiveRateLimits ?? 1)
+        : 0
+    consecutiveRateLimits = prevCount + 1
+    rateLimitScope = input.rateLimitScope ?? classified.rateLimitScope ?? 'account'
+
+    if (input.progressiveBackoff === true) {
+      const idx = Math.min(consecutiveRateLimits - 1, RATE_LIMIT_BACKOFF_LADDER_MS.length - 1)
+      const ladderMs = RATE_LIMIT_BACKOFF_LADDER_MS[idx]!
+      const rand = input.jitterRandom ? input.jitterRandom() : Math.random()
+      const factor = 1 - RATE_LIMIT_JITTER_RATIO + 2 * RATE_LIMIT_JITTER_RATIO * rand
+      baseDelayMs = Math.round(ladderMs * factor)
+    } else {
+      baseDelayMs = RATE_LIMIT_DEFAULT_COOLDOWN_MS
+    }
+  }
+
   const delayMs =
     input.retryAfterMs !== undefined && Number.isFinite(input.retryAfterMs) && input.retryAfterMs > 0
       ? input.retryAfterMs
-      : cooldownMsForOutcome(outcome)
+      : baseDelayMs
 
   return {
     outcome,
     ...(delayMs > 0 ? { retryAtMs: nowMs + delayMs } : {}),
     message: redactSecrets(classified.message),
+    ...(consecutiveRateLimits === undefined ? {} : { consecutiveRateLimits }),
+    ...(rateLimitScope === undefined ? {} : { rateLimitScope }),
   }
 }
 
@@ -139,10 +192,7 @@ export async function probeModelForAccount(
         bodyText ||
         `HTTP ${res.status}`
 
-      const retryAfterHeader = res.headers.get('retry-after')
-      const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN
-      const retryAfterMs =
-        Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : undefined
+      const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsed, bodyText)
 
       if (res.ok && bizCode === 0) {
         return {
@@ -162,12 +212,16 @@ export async function probeModelForAccount(
         retryAfterMs,
       })
       return {
-        outcome: failed.outcome,
+        outcome: failed.outcome ?? 'transport-error',
         atMs: Date.now(),
         source: 'test-batch',
         modelId,
         latencyMs: Date.now() - startedAtMs,
         ...(failed.retryAtMs === undefined ? {} : { retryAtMs: failed.retryAtMs }),
+        ...(failed.consecutiveRateLimits === undefined
+          ? {}
+          : { consecutiveRateLimits: failed.consecutiveRateLimits }),
+        ...(failed.rateLimitScope === undefined ? {} : { rateLimitScope: failed.rateLimitScope }),
         message: failed.message,
       }
     }
@@ -213,7 +267,7 @@ export async function probeModelForAccount(
       message: error instanceof Error ? error.message : String(error),
     })
     return {
-      outcome: failed.outcome,
+      outcome: failed.outcome ?? 'transport-error',
       atMs: Date.now(),
       source: 'test-batch',
       modelId,

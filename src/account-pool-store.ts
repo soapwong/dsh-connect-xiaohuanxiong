@@ -122,6 +122,46 @@ export class XiaohuanxiongPoolStore {
     }))
   }
 
+  async recordSuccess(accountId: string, modelId?: string): Promise<PoolRuntimeState> {
+    return this.update(state => {
+      const prev = state.probes[accountId]
+      const needsHeal =
+        prev !== undefined &&
+        (prev.outcome !== 'ok' || (prev.consecutiveRateLimits ?? 0) > 0 || prev.retryAtMs !== undefined)
+      if (!needsHeal) {
+        return {
+          ...state,
+          lastRoutedAccountId: accountId,
+        }
+      }
+      return {
+        ...state,
+        lastRoutedAccountId: accountId,
+        probes: {
+          ...state.probes,
+          [accountId]: {
+            outcome: 'ok',
+            atMs: Date.now(),
+            source: 'live-request',
+            ...(modelId === undefined ? {} : { modelId }),
+          },
+        },
+      }
+    })
+  }
+
+  async clearProbe(accountId: string): Promise<PoolRuntimeState> {
+    return this.update(state => {
+      if (!(accountId in state.probes)) return state
+      const nextProbes = { ...state.probes }
+      delete nextProbes[accountId]
+      return {
+        ...state,
+        probes: nextProbes,
+      }
+    })
+  }
+
   async resetProbes(): Promise<PoolRuntimeState> {
     return this.update(state => ({
       ...state,

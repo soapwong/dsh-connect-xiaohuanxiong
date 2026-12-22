@@ -42,6 +42,20 @@ export const XIAOHUANXIONG_COMPOSER_CSS = `
 }
 .dsm-xhx-composer-trigger:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.14));color:var(--dsw-alias-label-primary,inherit)}
 .dsm-xhx-composer-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#ea863f);outline-offset:1px}
+.dsm-xhx-composer-trigger-warn{
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 16%,transparent);
+  color:var(--dsw-alias-state-warn-primary,#d97706);
+  font-weight:600;
+}
+.dsm-xhx-composer-trigger-warn:hover{
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 24%,transparent);
+  color:var(--dsw-alias-state-warn-primary,#d97706);
+}
+.dsm-xhx-composer-trigger-expiring{
+  font-size:10px;line-height:14px;padding:0 4px;border-radius:4px;
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 16%,transparent);
+  color:var(--dsw-alias-state-warn-primary,#d97706);
+}
 .dsm-xhx-composer-panel{
   position:fixed;z-index:1100;box-sizing:border-box;
   width:min(316px,calc(100vw - 24px));padding:12px;
@@ -83,10 +97,36 @@ export const XIAOHUANXIONG_COMPOSER_CSS = `
 .dsm-xhx-composer-switch:disabled{cursor:default}
 .dsm-xhx-composer-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-dimmed,rgba(148,163,184,.5))}
 .dsm-xhx-composer-dot-active{background:var(--dsw-alias-state-success-primary,#10b981)}
+.dsm-xhx-composer-dot-warn{background:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.dsm-xhx-composer-dot-err{background:var(--dsw-alias-state-error-primary,#ef4444)}
 .dsm-xhx-composer-who{display:flex;flex-direction:column;min-width:0;gap:1px}
 .dsm-xhx-composer-name{color:var(--dsw-alias-label-primary,#f1f5f9);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsm-xhx-composer-sub{font-size:11px;line-height:14px;color:var(--dsw-alias-label-tertiary,#9aa0a8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsm-xhx-composer-active-tag{color:var(--dsw-alias-state-success-primary,#10b981)}
+.dsm-xhx-composer-health-row{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:2px}
+.dsm-xhx-composer-health{
+  display:inline-flex;align-items:center;padding:0 5px;border-radius:999px;
+  font-size:10px;line-height:14px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+.dsm-xhx-composer-health-ok{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#10b981) 14%,transparent);color:var(--dsw-alias-state-success-primary,#10b981)}
+.dsm-xhx-composer-health-warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 16%,transparent);color:var(--dsw-alias-state-warn-primary,#d97706)}
+.dsm-xhx-composer-health-err{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ef4444) 16%,transparent);color:var(--dsw-alias-state-error-primary,#ef4444)}
+.dsm-xhx-composer-warn-box{
+  margin-bottom:8px;padding:7px 9px;border-radius:8px;
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 12%,transparent);
+  border:1px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 28%,transparent);
+  display:flex;flex-direction:column;gap:6px;
+}
+.dsm-xhx-composer-quick-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsm-xhx-composer-btn-primary{
+  appearance:none;display:inline-flex;align-items:center;gap:4px;
+  padding:2px 8px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 45%,transparent);
+  border-radius:999px;background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 18%,transparent);
+  color:var(--dsw-alias-state-warn-primary,#d97706);
+  font:inherit;font-size:11px;line-height:16px;font-weight:600;cursor:pointer;white-space:nowrap;
+}
+.dsm-xhx-composer-btn-primary:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 26%,transparent)}
+.dsm-xhx-composer-btn-primary:disabled{opacity:.55;cursor:default}
 .dsm-xhx-composer-foot{
   display:flex;align-items:center;justify-content:space-between;gap:8px;
   margin-top:8px;padding-top:7px;

@@ -2,6 +2,24 @@
 
 All notable changes to `dsh-connect-xiaohuanxiong` are documented in this file.
 
+## [0.1.5] - 2026-12-22
+
+### Added
+- **Rate-Limit Shield (`rateLimitShield`, default `true`)**:
+  - Added per-account request pacing (`400ms`), local cooldown circuit-breaker (zero-traffic fail-fast `429` with `Retry-After` & `retry-after-ms` when remaining cooldown `> 15s`; abortable inline wait + single-flight half-open recovery probe when `<= 15s`), and progressive 429 backoff (`90s -> 180s -> 360s -> 600s` with ±15% jitter) honoring upstream `retry-after-ms`, `retry-after` (seconds / HTTP-date), `x-ratelimit-reset-after`, JSON body, and text hints.
+  - Added a live `rateLimitShield` toggle in Settings and a per-account **Clear Cooldown** action (`POST /pool?action=clear-probe`).
+- **Cooldown & Health Visibility in Composer & Settings UI**:
+  - Updated the Composer points pill to switch into an amber live countdown indicator (`⏳`) while the active account is rate-limited, with quick-switch to healthy accounts and IAM token expiring warnings in the popover (`GET /points` now exposes secret-free health/IAM fields and `accountMode`; `GET /status` exposes `pool.earliestRetryAtMs` and `features.rateLimitShield`).
+  - Added live cooldown countdowns and per-account clear-cooldown buttons in the Settings Account Pool section.
+
+### Improved
+- **SSE First-Frame Business Error Peek & Pool Resilience**:
+  - Loopback shim now peeks the first SSE `data:` frame before committing HTTP 200 headers so HTTP 200 business errors (`200003` auth refresh, `200109` rate-limit failover) recover cleanly instead of producing empty replies, while seamlessly replaying healthy streams.
+  - Distinguished model-scoped vs account-scoped `rate-limited` exclusions and added concurrent `inFlight` spreading in `rankPool` while preserving serial `lastRoutedAccountId` stickiness.
+  - Prevented `AbortError`, `context_length`, and non-model `invalid_request` errors from poisoning `pool-state.json`, added `recordSuccess` probe self-healing, and skipped `fetchTurnPoints` on free (`0x`) models.
+  - Ensured `resolveRoutingResult` / `resolveRoutingCandidates` never silently bypass hard exclusions (`excluded-by-user`, `below-credit-floor`, `out-of-credit`, `auth-failed`, `expired-iam`).
+  - Extended `web-search` and `image-tool` with HTTP 200 biz-code (`200003`/`200109`) pool failover and per-account cooldown isolation in `image-tool`.
+
 ## [0.1.4] - 2026-12-18
 
 ### Added

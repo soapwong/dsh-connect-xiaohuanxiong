@@ -22,7 +22,11 @@ import {
 } from '../status-paths.ts'
 import { AccountPoolSection } from './AccountPoolSection.tsx'
 import { AccountTransferSection } from './AccountTransferSection.tsx'
-import { formatPointsCount, XIAOHUANXIONG_WEB_HOME_URL } from './ComposerPoints.tsx'
+import {
+  formatPointsCount,
+  IAM_EXPIRING_THRESHOLD_MS,
+  XIAOHUANXIONG_WEB_HOME_URL,
+} from './ComposerPoints.tsx'
 import { PluginIcon } from './icon.ts'
 import type { XiaohuanxiongSettingsKey } from './locales.ts'
 import { resolveRequestUrl } from './request-url.ts'
@@ -68,6 +72,7 @@ const DEFAULT_FEATURES: XiaohuanxiongWebFeatures = {
   creditPosition: 'composer',
   showTurnPoints: true,
   catalogRefreshHours: 6,
+  rateLimitShield: true,
 }
 
 const THINKING_LEVEL_OPTIONS: readonly ('' | RaccoonThinkingLevel)[] = [
@@ -1023,6 +1028,38 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
                         acc.isActive
                           ? h('span', { style: STYLES['badgeOk'] }, t('accounts.active'))
                           : null,
+                        acc.probe !== undefined && acc.probe.outcome !== 'ok'
+                          ? h(
+                              'span',
+                              {
+                                style:
+                                  acc.probe.outcome === 'auth-failed' ||
+                                  acc.probe.outcome === 'out-of-credit'
+                                    ? {
+                                        ...STYLES['badgeWarn'],
+                                        background: 'rgba(239, 68, 68, 0.16)',
+                                        color: 'var(--dsw-alias-state-error-primary, #ef4444)',
+                                      }
+                                    : STYLES['badgeWarn'],
+                                title: acc.probe.message,
+                              },
+                              t(`pool.outcome.${acc.probe.outcome}` as XiaohuanxiongSettingsKey),
+                            )
+                          : null,
+                        acc.isIamToken &&
+                        acc.expiresAtMs !== undefined &&
+                        acc.expiresAtMs - nowMs <= IAM_EXPIRING_THRESHOLD_MS
+                          ? h(
+                              'span',
+                              {
+                                style: STYLES['badgeWarn'],
+                                title: status.desktopDetected
+                                  ? t('accounts.iamExpiringHint')
+                                  : t('composer.tokenExpiring'),
+                              },
+                              t('composer.tokenExpiring'),
+                            )
+                          : null,
                         acc.expiresAtMs
                           ? h(
                               'span',
@@ -1429,6 +1466,27 @@ export function XiaohuanxiongCard(props: XiaohuanxiongCardInjected): JSX.Element
               void handleWritePref('showTurnPoints', e.target.checked),
           }),
           t('prefs.showTurnPoints'),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('input', {
+              type: 'checkbox',
+              checked: features.rateLimitShield !== false,
+              disabled: !writable,
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                void handleWritePref('rateLimitShield', e.target.checked),
+            }),
+            t('prefs.rateLimitShield'),
+          ),
+          h(
+            'div',
+            { style: { paddingLeft: '22px', fontSize: '11px', opacity: 0.75, lineHeight: 1.45 } },
+            t('prefs.rateLimitShieldHint'),
+          ),
         ),
         h(
           'label',

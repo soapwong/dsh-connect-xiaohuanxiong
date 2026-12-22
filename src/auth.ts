@@ -18,7 +18,7 @@ import type {
   XiaohuanxiongOrgInfo,
   XiaohuanxiongPoolStrategy,
 } from './status-paths.ts'
-import { orderedFailoverCandidates, type PoolMemberInput } from './account-pool.ts'
+import { rankPool, type PoolMemberInput } from './account-pool.ts'
 import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
 import {
   canonicalAccountId,
@@ -62,6 +62,57 @@ export class XiaohuanxiongAuthError extends Error {
 export function isXiaohuanxiongAuthError(error: unknown): error is XiaohuanxiongAuthError {
   return error instanceof XiaohuanxiongAuthError
 }
+
+export class XiaohuanxiongPoolRoutingError extends Error {
+  readonly code: 'POOL_ALL_COOLING' | 'POOL_NO_HEALTHY'
+  readonly httpStatus: number
+  readonly retryAfterMs?: number
+  readonly earliestRetryAtMs?: number
+  readonly reason?: string
+
+  constructor(
+    code: 'POOL_ALL_COOLING' | 'POOL_NO_HEALTHY',
+    message: string,
+    details: {
+      httpStatus: number
+      retryAfterMs?: number
+      earliestRetryAtMs?: number
+      reason?: string
+    },
+  ) {
+    super(redactSecrets(message))
+    this.name = 'XiaohuanxiongPoolRoutingError'
+    this.code = code
+    this.httpStatus = details.httpStatus
+    if (details.retryAfterMs !== undefined) this.retryAfterMs = details.retryAfterMs
+    if (details.earliestRetryAtMs !== undefined) this.earliestRetryAtMs = details.earliestRetryAtMs
+    if (details.reason !== undefined) this.reason = details.reason
+  }
+}
+
+export function isXiaohuanxiongPoolRoutingError(
+  error: unknown,
+): error is XiaohuanxiongPoolRoutingError {
+  return error instanceof XiaohuanxiongPoolRoutingError
+}
+
+export type XiaohuanxiongRoutingResult =
+  | {
+      kind: 'candidates'
+      credentials: XiaohuanxiongCredential[]
+    }
+  | {
+      kind: 'all-cooling'
+      earliestRetryAtMs: number
+      earliestAccountId: string
+      earliestCredential: XiaohuanxiongCredential
+      coolingCount: number
+      totalInPool: number
+    }
+  | {
+      kind: 'no-healthy'
+      reason: string
+    }
 
 export function clientPlatformTag(
   platform: NodeJS.Platform = process.platform,
@@ -781,22 +832,25 @@ export class XiaohuanxiongAuthManager {
   }
 
   /**
-   * Resolve ordered candidate credentials for an upstream chat request:
+   * Resolve structured routing result for an upstream request:
    * - In `'manual'` mode: returns only Vault's active account (never fails over silently).
-   * - In `'pool'` mode: returns all eligible pool accounts ordered by `rankPool`.
+   * - In `'pool'` mode: returns eligible pool accounts ordered by `rankPool`, or structured
+   *   `all-cooling` / `no-healthy` status without silently bypassing hard exclusions.
    */
-  async resolveRoutingCandidates(options: {
+  async resolveRoutingResult(options: {
     modelId?: string
     accountMode?: XiaohuanxiongAccountMode
     poolStrategy?: XiaohuanxiongPoolStrategy
     poolExcludedAccountIds?: readonly string[]
     poolCreditFloor?: number
     poolStore?: XiaohuanxiongPoolStore
-  } = {}): Promise<XiaohuanxiongCredential[]> {
+    inFlightByAccount?: ReadonlyMap<string, number>
+    nowMs?: number
+  } = {}): Promise<XiaohuanxiongRoutingResult> {
     const mode = options.accountMode ?? 'manual'
     if (mode === 'manual') {
       const cred = await this.acquireValidCredential()
-      return [cred]
+      return { kind: 'candidates', credentials: [cred] }
     }
 
     const listed = await this.store.listAccounts()
@@ -807,32 +861,117 @@ export class XiaohuanxiongAuthManager {
       )
     }
 
+    const nowMs = options.nowMs ?? Date.now()
     const poolState = options.poolStore ? await options.poolStore.read() : undefined
     const excludedSet = new Set(options.poolExcludedAccountIds ?? [])
     const memberInputs: PoolMemberInput[] = listed.accounts.map(cred => {
       const accountId = canonicalAccountId(cred)
+      const inFlight = options.inFlightByAccount?.get(accountId)
       return {
         accountId,
         credential: { ...cred, accountId },
         inPool: !excludedSet.has(accountId),
         points: poolState?.points[accountId],
         probe: poolState?.probes[accountId],
+        ...(inFlight === undefined ? {} : { inFlight }),
       }
     })
 
-    const ranked = orderedFailoverCandidates(memberInputs, {
+    const ranked = rankPool(memberInputs, {
       modelId: options.modelId,
       strategy: options.poolStrategy ?? 'daily-first',
       creditFloor: options.poolCreditFloor ?? 0,
       lastRoutedAccountId: poolState?.lastRoutedAccountId ?? listed.activeAccountId,
+      nowMs,
     })
 
-    if (ranked.length === 0) {
-      const fallback = await this.acquireValidCredential()
-      return [fallback]
+    const eligible = ranked.filter(item => item.eligible)
+    if (eligible.length > 0) {
+      return {
+        kind: 'candidates',
+        credentials: eligible.map(item => item.credential),
+      }
     }
 
-    return ranked.map(item => item.credential)
+    const inPoolMembers = ranked.filter(item => item.inPool)
+    const cooling = inPoolMembers
+      .filter(
+        item =>
+          (item.exclusion === 'rate-limited' ||
+            item.exclusion === 'transport-cooldown' ||
+            item.exclusion === 'model-unavailable') &&
+          item.retryAtMs !== undefined,
+      )
+      .sort((a, b) => (a.retryAtMs ?? Number.POSITIVE_INFINITY) - (b.retryAtMs ?? Number.POSITIVE_INFINITY))
+
+    if (cooling.length > 0) {
+      const earliest = cooling[0]!
+      return {
+        kind: 'all-cooling',
+        earliestRetryAtMs: earliest.retryAtMs!,
+        earliestAccountId: earliest.accountId,
+        earliestCredential: earliest.credential,
+        coolingCount: cooling.length,
+        totalInPool: inPoolMembers.length,
+      }
+    }
+
+    const reason =
+      inPoolMembers.length === 0
+        ? 'excluded-by-user'
+        : (inPoolMembers[0]?.exclusion ?? 'no-healthy')
+    return { kind: 'no-healthy', reason }
+  }
+
+  /**
+   * Resolve ordered candidate credentials for an upstream chat request:
+   * - In `'manual'` mode: returns only Vault's active account (never fails over silently).
+   * - In `'pool'` mode: returns all eligible pool accounts ordered by `rankPool`.
+   *   Never silently falls back to an excluded/unhealthy account when none are eligible.
+   */
+  async resolveRoutingCandidates(options: {
+    modelId?: string
+    accountMode?: XiaohuanxiongAccountMode
+    poolStrategy?: XiaohuanxiongPoolStrategy
+    poolExcludedAccountIds?: readonly string[]
+    poolCreditFloor?: number
+    poolStore?: XiaohuanxiongPoolStore
+    inFlightByAccount?: ReadonlyMap<string, number>
+    nowMs?: number
+  } = {}): Promise<XiaohuanxiongCredential[]> {
+    const result = await this.resolveRoutingResult(options)
+    if (result.kind === 'candidates') {
+      return result.credentials
+    }
+    if (result.kind === 'all-cooling') {
+      const nowMs = options.nowMs ?? Date.now()
+      const remainingMs = Math.max(1_000, result.earliestRetryAtMs - nowMs)
+      const waitSec = Math.max(1, Math.ceil(remainingMs / 1000))
+      throw new XiaohuanxiongPoolRoutingError(
+        'POOL_ALL_COOLING',
+        `All ${result.coolingCount}/${result.totalInPool} pool accounts are cooling down (earliest recovery in ${waitSec}s). Wait before retrying, add more accounts, or clear cooldown in Settings.`,
+        {
+          httpStatus: 429,
+          retryAfterMs: remainingMs,
+          earliestRetryAtMs: result.earliestRetryAtMs,
+          reason: 'rate-limited',
+        },
+      )
+    }
+    const httpStatus =
+      result.reason === 'auth-failed' || result.reason === 'expired-iam'
+        ? 401
+        : result.reason === 'out-of-credit' || result.reason === 'below-credit-floor'
+          ? 429
+          : 503
+    throw new XiaohuanxiongPoolRoutingError(
+      'POOL_NO_HEALTHY',
+      `No eligible account available in Xiaohuanxiong pool (reason: ${result.reason}). Check account status or credit floor in Settings.`,
+      {
+        httpStatus,
+        reason: result.reason,
+      },
+    )
   }
 
   private pruneExpiredSessions(): void {

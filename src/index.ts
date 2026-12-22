@@ -58,11 +58,14 @@ import {
   fetchUserInfo,
   generateQrCodeToken,
   isXiaohuanxiongAuthError,
+  isXiaohuanxiongPoolRoutingError,
   pollQrLoginCode,
   refreshAccessToken,
   verifyAndSaveToken,
   XiaohuanxiongAuthError,
   XiaohuanxiongAuthManager,
+  XiaohuanxiongPoolRoutingError,
+  type XiaohuanxiongRoutingResult,
 } from './auth.ts'
 import {
   DEFAULT_XIAOHUANXIONG_MODEL,
@@ -148,6 +151,8 @@ import {
   cooldownMsForOutcome,
   outcomeOfFailure,
   probeModelForAccount,
+  RATE_LIMIT_BACKOFF_LADDER_MS,
+  RATE_LIMIT_JITTER_RATIO,
 } from './probe.ts'
 import { createXiaohuanxiongShim, type XiaohuanxiongShim } from './shim.ts'
 import {
@@ -173,11 +178,14 @@ import {
   type XiaohuanxiongPointsBalance,
   type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongProbeResponse,
+  type XiaohuanxiongRateLimitScope,
+  type XiaohuanxiongWebPointsAccountRow,
   type XiaohuanxiongWebPointsSnapshot,
   type XiaohuanxiongWebPool,
   type XiaohuanxiongWebStatus,
 } from './status-paths.ts'
 import {
+  canonicalAccountId,
   decodeJwtClaims,
   discoverDesktopAuthCandidates,
   isCredentialExpired,
@@ -209,6 +217,9 @@ import {
   buildUpstreamHeaders,
   classifyUpstreamFailure,
   extractSenseNovaPseudoToolCalls,
+  MAX_RETRY_AFTER_MS,
+  MIN_RETRY_AFTER_MS,
+  parseUpstreamRetryAfterMs,
   prepareXiaohuanxiongChatBody,
   XiaohuanxiongUpstreamClient,
   XiaohuanxiongUpstreamError,
@@ -302,12 +313,15 @@ export {
   isRaccoonThinkingLevel,
   isSameXiaohuanxiongAccount,
   isXiaohuanxiongAuthError,
+  isXiaohuanxiongPoolRoutingError,
   mapEffortToRaccoonThinkingLevel,
   MAX_CATALOG_REFRESH_HOURS,
   MAX_INPUT_IMAGE_BYTES,
   MAX_RATE_LIMIT_BACKOFF_MS,
+  MAX_RETRY_AFTER_MS,
   measureTps,
   MIN_CATALOG_REFRESH_HOURS,
+  MIN_RETRY_AFTER_MS,
   nextCatalogRefreshDelayMs,
   orderedFailoverCandidates,
   outcomeOfFailure,
@@ -316,6 +330,7 @@ export {
   parseMcpWebSearchResult,
   parseModelCatalogResponse,
   parseTransferFile,
+  parseUpstreamRetryAfterMs,
   planToOp,
   pollQrLoginCode,
   prepareXiaohuanxiongChatBody,
@@ -326,6 +341,8 @@ export {
   pruneTempDir,
   RACCOON_THINKING_LEVELS,
   rankPool,
+  RATE_LIMIT_BACKOFF_LADDER_MS,
+  RATE_LIMIT_JITTER_RATIO,
   readHostHeartbeat,
   readWebSearchTakeover,
   recordCatalogRefreshFailure,
@@ -383,6 +400,7 @@ export {
   XIAOHUANXIONG_POOL_PATH,
   XIAOHUANXIONG_POOL_STATE_FILENAME,
   xiaohuanxiongPoolStateFile,
+  XiaohuanxiongPoolRoutingError,
   XiaohuanxiongPoolStore,
   XIAOHUANXIONG_PROBE_PATH,
   XIAOHUANXIONG_PROVIDER,
@@ -435,8 +453,11 @@ export {
   type XiaohuanxiongPointsBalance,
   type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongProbeResponse,
+  type XiaohuanxiongRateLimitScope,
+  type XiaohuanxiongRoutingResult,
   type XiaohuanxiongSearchDeps,
   type XiaohuanxiongShim,
+  type XiaohuanxiongWebPointsAccountRow,
   type XiaohuanxiongWebPointsSnapshot,
   type XiaohuanxiongWebPool,
   type XiaohuanxiongWebStatus,
@@ -482,6 +503,7 @@ export interface Config {
   showTurnPoints?: boolean
   enableWebSearch?: boolean
   enableImageTool?: boolean
+  rateLimitShield?: boolean
 }
 
 const savedThinkingSchema = z.object({
@@ -664,6 +686,14 @@ export const Config: z<Config> = z.object({
       .default(false)
       .description('Register the xiaohuanxiong_draw_image agent tool for text-to-image and image editing (consumes points).'),
   ) as unknown as z<boolean>,
+  rateLimitShield: asVolatile(
+    z
+      .boolean()
+      .default(true)
+      .description(
+        'Enable client-side rate-limit protection (per-account request pacing, pre-flight cooldown circuit-breaker, and progressive 429 backoff).',
+      ),
+  ) as unknown as z<boolean>,
 })
 
 function readConfigSnapshot(
@@ -728,6 +758,7 @@ function readConfigSnapshot(
   const showTurnPoints = unwrapped.showTurnPoints !== false
   const enableWebSearch = unwrapped.enableWebSearch === true
   const enableImageTool = unwrapped.enableImageTool === true
+  const rateLimitShield = unwrapped.rateLimitShield !== false
 
   return {
     enabled,
@@ -751,6 +782,7 @@ function readConfigSnapshot(
     showTurnPoints,
     enableWebSearch,
     enableImageTool,
+    rateLimitShield,
     ...(typeof unwrapped.origin === 'string' && unwrapped.origin.trim() !== ''
       ? { origin: unwrapped.origin.trim() }
       : {}),
@@ -797,12 +829,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   let adapterHandle: XiaohuanxiongAdapterHandle | undefined
   let catalogScheduleState: CatalogScheduleState = initialCatalogScheduleState()
   let catalogRefreshTimer: ReturnType<typeof setTimeout> | undefined
+  const TURN_BALANCE_DEBOUNCE_MS = 15_000
+  const turnBalanceTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   const clearCatalogRefreshTimer = (): void => {
     if (catalogRefreshTimer !== undefined) {
       clearTimeout(catalogRefreshTimer)
       catalogRefreshTimer = undefined
     }
+  }
+
+  const clearTurnBalanceTimers = (): void => {
+    for (const timer of turnBalanceTimers.values()) {
+      clearTimeout(timer)
+    }
+    turnBalanceTimers.clear()
   }
 
   const rescheduleCatalogRefresh = (): void => {
@@ -822,12 +863,44 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           rescheduleCatalogRefresh()
           return
         }
+        // Mute background catalog refresh when active account is currently in rate-limited cooldown
+        const liveSnap = current()
+        if (liveSnap.accountMode === 'manual') {
+          const aid = canonicalAccountId(existing)
+          const pState = await poolStore.read().catch(() => undefined)
+          const probe = pState?.probes[aid]
+          if (
+            probe?.outcome === 'rate-limited' &&
+            probe.retryAtMs !== undefined &&
+            Date.now() < probe.retryAtMs
+          ) {
+            catalogScheduleState = recordCatalogRefreshFailure(catalogScheduleState, {
+              httpStatus: 429,
+              retryAfterMs: probe.retryAtMs - Date.now(),
+            })
+            rescheduleCatalogRefresh()
+            return
+          }
+        }
         try {
           await refreshLiveCatalog()
         } catch (error: unknown) {
           const httpStatus =
-            error instanceof XiaohuanxiongUpstreamError ? error.classified.httpStatus : undefined
-          catalogScheduleState = recordCatalogRefreshFailure(catalogScheduleState, { httpStatus })
+            error instanceof XiaohuanxiongUpstreamError
+              ? error.classified.httpStatus
+              : isXiaohuanxiongPoolRoutingError(error)
+                ? error.httpStatus
+                : undefined
+          const retryAfterMs =
+            error instanceof XiaohuanxiongUpstreamError
+              ? error.retryAfterMs
+              : isXiaohuanxiongPoolRoutingError(error)
+                ? error.retryAfterMs
+                : undefined
+          catalogScheduleState = recordCatalogRefreshFailure(catalogScheduleState, {
+            httpStatus,
+            retryAfterMs,
+          })
           rescheduleCatalogRefresh()
         }
       })()
@@ -836,17 +909,82 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
 
   const refreshLiveCatalog = async (signal?: AbortSignal): Promise<ParsedModelCatalog> => {
-    const credential = await auth.acquireValidCredential(
-      signal === undefined ? {} : { signal },
-    )
-    const parsed = await client.fetchModelCatalog(credential, signal)
-    if (!stopped) {
-      catalog.setCatalog(parsed.models, 'upstream', parsed.defaultModelId)
-      adapterHandle?.invalidate()
-      catalogScheduleState = recordCatalogRefreshSuccess(catalogScheduleState)
-      rescheduleCatalogRefresh()
+    const snap = current()
+    const candidates = await auth.resolveRoutingCandidates({
+      accountMode: snap.accountMode,
+      poolStrategy: snap.poolStrategy,
+      poolExcludedAccountIds: snap.poolExcludedAccountIds,
+      poolCreditFloor: snap.poolCreditFloor,
+      poolStore,
+    })
+    const maxAttempts = snap.accountMode === 'pool' ? Math.min(3, candidates.length) : 1
+    let lastError: unknown
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const candidate = candidates[attempt]!
+      const credential = await auth.ensureFreshCredential(candidate, signal === undefined ? {} : { signal })
+      const accountId = canonicalAccountId(credential)
+      try {
+        const parsed = await client.fetchModelCatalog(credential, signal)
+        await poolStore.recordSuccess(accountId).catch(() => undefined)
+        if (!stopped) {
+          catalog.setCatalog(parsed.models, 'upstream', parsed.defaultModelId)
+          adapterHandle?.invalidate()
+          catalogScheduleState = recordCatalogRefreshSuccess(catalogScheduleState)
+          rescheduleCatalogRefresh()
+        }
+        return parsed
+      } catch (error: unknown) {
+        lastError = error
+        const isAbort = signal?.aborted || (error as { name?: unknown } | null)?.name === 'AbortError'
+        if (isAbort) throw error
+
+        if (error instanceof XiaohuanxiongUpstreamError || isXiaohuanxiongAuthError(error)) {
+          const prevState = await poolStore.read().catch(() => undefined)
+          const failed = outcomeOfFailure({
+            status: error instanceof XiaohuanxiongUpstreamError ? error.classified.httpStatus : 401,
+            bizCode: error.bizCode,
+            code: error instanceof XiaohuanxiongUpstreamError ? error.classified.openAiCode : undefined,
+            message: error.message,
+            retryAfterMs: error instanceof XiaohuanxiongUpstreamError ? error.retryAfterMs : undefined,
+            prevProbe: prevState?.probes[accountId],
+            rateLimitScope: error instanceof XiaohuanxiongUpstreamError ? error.rateLimitScope : undefined,
+            progressiveBackoff: snap.rateLimitShield,
+          })
+          if (failed.outcome !== undefined) {
+            await poolStore
+              .recordProbe(accountId, {
+                outcome: failed.outcome,
+                atMs: Date.now(),
+                source: 'live-request',
+                ...(failed.retryAtMs === undefined ? {} : { retryAtMs: failed.retryAtMs }),
+                ...(failed.consecutiveRateLimits === undefined
+                  ? {}
+                  : { consecutiveRateLimits: failed.consecutiveRateLimits }),
+                ...(failed.rateLimitScope === undefined
+                  ? {}
+                  : { rateLimitScope: failed.rateLimitScope }),
+                message: failed.message,
+              })
+              .catch(() => undefined)
+          }
+        }
+
+        const retryable =
+          snap.accountMode === 'pool' &&
+          attempt + 1 < maxAttempts &&
+          (isXiaohuanxiongAuthError(error) ||
+            (error instanceof XiaohuanxiongUpstreamError &&
+              (error.classified.kind === 'rate_limit' ||
+                error.classified.kind === 'auth' ||
+                error.classified.kind === 'server')))
+        if (!retryable) {
+          throw error
+        }
+      }
     }
-    return parsed
+
+    throw lastError ?? new Error('Catalog refresh failed')
   }
 
   const auth = new XiaohuanxiongAuthManager(store, {
@@ -867,6 +1005,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     poolStrategy: () => current().poolStrategy,
     poolExcludedAccountIds: () => current().poolExcludedAccountIds,
     poolCreditFloor: () => current().poolCreditFloor,
+    rateLimitShield: () => current().rateLimitShield,
+    isFreeModel: modelId => {
+      const info = catalog.find(modelId)
+      return info !== undefined && isFreeModel(info)
+    },
     showTurnPoints: () => current().showTurnPoints,
     fetchTurnPoints: (cred, ids) => {
       const origin = current().origin
@@ -874,16 +1017,36 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
     onTurnFinished: (cred, accountId) => {
       invalidatePointsCache(store, accountId)
-      const origin = current().origin
-      void fetchPointsBalance(cred, {
-        ...(origin === undefined ? {} : { origin }),
-        timeoutMs: 5_000,
-      })
-        .then(async bal => {
-          updatePointsCache(store, accountId, bal)
-          await poolStore.recordPoints(accountId, bal).catch(() => undefined)
-        })
-        .catch(() => undefined)
+      const prevTimer = turnBalanceTimers.get(accountId)
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer)
+      }
+      const timer = setTimeout(() => {
+        turnBalanceTimers.delete(accountId)
+        if (stopped) return
+        void (async () => {
+          const pState = await poolStore.read().catch(() => undefined)
+          const probe = pState?.probes[accountId]
+          if (
+            probe?.outcome === 'rate-limited' &&
+            probe.retryAtMs !== undefined &&
+            Date.now() < probe.retryAtMs
+          ) {
+            return
+          }
+          const origin = current().origin
+          const bal = await fetchPointsBalance(cred, {
+            ...(origin === undefined ? {} : { origin }),
+            timeoutMs: 5_000,
+          }).catch(() => undefined)
+          if (bal !== undefined && !stopped) {
+            updatePointsCache(store, accountId, bal)
+            await poolStore.recordPoints(accountId, bal).catch(() => undefined)
+          }
+        })()
+      }, TURN_BALANCE_DEBOUNCE_MS)
+      timer.unref?.()
+      turnBalanceTimers.set(accountId, timer)
     },
     defaultThinkingLevel: () => {
       const level = current().defaultThinkingLevel
@@ -895,6 +1058,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.effect(() => () => {
     stopped = true
     clearCatalogRefreshTimer()
+    clearTurnBalanceTimers()
     auth.dispose()
     void shim.close()
     void (async () => {
@@ -980,13 +1144,27 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   let hostSearchTakenOver = false
   let takeoverInFlight = false
 
+  const resolveToolCandidates = (): Promise<XiaohuanxiongCredential[]> => {
+    const snap = current()
+    return auth.resolveRoutingCandidates({
+      accountMode: snap.accountMode,
+      poolStrategy: snap.poolStrategy,
+      poolExcludedAccountIds: snap.poolExcludedAccountIds,
+      poolCreditFloor: snap.poolCreditFloor,
+      poolStore,
+    })
+  }
+
   const searchProvider = createXiaohuanxiongSearchProvider({
     resolveCredential: () => auth.acquireValidCredential(),
+    resolveCandidates: resolveToolCandidates,
     refreshToken: cred =>
       auth.ensureFreshCredential(cred, {
         forceRefresh: true,
         rejectedToken: cred.accessToken,
       }),
+    poolStore,
+    rateLimitShield: () => current().rateLimitShield,
     origin: () => current().origin,
     logger: ctx.logger,
   })
@@ -1115,11 +1293,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
 
   const imageTool = createXiaohuanxiongImageTool({
     resolveCredential: () => auth.acquireValidCredential(),
+    resolveCandidates: resolveToolCandidates,
     refreshToken: cred =>
       auth.ensureFreshCredential(cred, {
         forceRefresh: true,
         rejectedToken: cred.accessToken,
       }),
+    poolStore,
+    rateLimitShield: () => current().rateLimitShield,
     origin: () => current().origin,
   })
 
@@ -1301,6 +1482,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           creditPosition: s.creditPosition,
           showTurnPoints: s.showTurnPoints,
           catalogRefreshHours: s.catalogRefreshHours,
+          rateLimitShield: s.rateLimitShield,
         }
       },
       origin: () => current().origin,

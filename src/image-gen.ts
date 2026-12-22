@@ -5,23 +5,34 @@
 
 import { basename } from 'node:path'
 import {
+  AUTH_REJECT_CODES,
   buildClientMetadataHeaders,
   XIAOHUANXIONG_DEFAULT_ORIGIN,
   type FetchLike,
 } from './auth.ts'
 import { redactSecrets, type XiaohuanxiongCredential } from './store.ts'
+import { parseUpstreamRetryAfterMs, RATE_LIMIT_BIZ_CODE } from './upstream.ts'
 
 export const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
 
 export class XiaohuanxiongImageError extends Error {
   readonly code: string
   readonly status?: number
+  readonly bizCode?: number
+  readonly retryAfterMs?: number
 
-  constructor(message: string, code: string, status?: number) {
+  constructor(
+    message: string,
+    code: string,
+    status?: number,
+    details?: { bizCode?: number; retryAfterMs?: number },
+  ) {
     super(message)
     this.name = 'XiaohuanxiongImageError'
     this.code = code
     if (status !== undefined) this.status = status
+    if (details?.bizCode !== undefined) this.bizCode = details.bizCode
+    if (details?.retryAfterMs !== undefined) this.retryAfterMs = details.retryAfterMs
   }
 }
 
@@ -117,19 +128,64 @@ export async function generateXiaohuanxiongImage(
   }
 
   const rawText = await res.text()
+  let parsedMaybe: unknown
+  try {
+    parsedMaybe = JSON.parse(rawText)
+  } catch {
+    parsedMaybe = undefined
+  }
+
   if (!res.ok) {
+    const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsedMaybe, rawText)
+    const bizCode =
+      typeof parsedMaybe === 'object' &&
+      parsedMaybe !== null &&
+      typeof (parsedMaybe as Record<string, unknown>)['code'] === 'number'
+        ? ((parsedMaybe as Record<string, unknown>)['code'] as number)
+        : undefined
+    const isAuth = res.status === 401 || (bizCode !== undefined && AUTH_REJECT_CODES.has(bizCode))
+    const isRateLimit = res.status === 429 || bizCode === RATE_LIMIT_BIZ_CODE
+    const waitHint =
+      isRateLimit && retryAfterMs !== undefined
+        ? ` (retry after ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s)`
+        : ''
     throw new XiaohuanxiongImageError(
-      `Image API HTTP ${res.status}: ${redactSecrets(rawText).slice(0, 240)}`,
-      res.status === 401 ? 'AUTH' : res.status === 429 ? 'RATE_LIMIT' : 'UPSTREAM_ERROR',
-      res.status,
+      `Image API HTTP ${res.status}${waitHint}: ${redactSecrets(rawText).slice(0, 240)}`,
+      isAuth ? 'AUTH' : isRateLimit ? 'RATE_LIMIT' : 'UPSTREAM_ERROR',
+      isAuth ? 401 : isRateLimit ? 429 : res.status,
+      {
+        ...(bizCode === undefined ? {} : { bizCode }),
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      },
     )
   }
 
-  const parsed = JSON.parse(rawText) as Record<string, unknown>
+  const parsed = (parsedMaybe ?? JSON.parse(rawText)) as Record<string, unknown>
   if (typeof parsed['code'] === 'number' && parsed['code'] !== 0) {
+    const bizCode = parsed['code']
+    const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsed, rawText)
+    if (AUTH_REJECT_CODES.has(bizCode)) {
+      throw new XiaohuanxiongImageError(
+        `Image API auth error ${bizCode}: ${redactSecrets(parsed['message'] ?? '')}`,
+        'AUTH',
+        401,
+        { bizCode },
+      )
+    }
+    if (bizCode === RATE_LIMIT_BIZ_CODE) {
+      const waitSec = Math.max(1, Math.ceil((retryAfterMs ?? 90_000) / 1000))
+      throw new XiaohuanxiongImageError(
+        `Image API rate limited (${bizCode}, retry after ${waitSec}s): ${redactSecrets(parsed['message'] ?? '')}`,
+        'RATE_LIMIT',
+        429,
+        { bizCode, retryAfterMs: retryAfterMs ?? 90_000 },
+      )
+    }
     throw new XiaohuanxiongImageError(
-      `Image API error ${parsed['code']}: ${redactSecrets(parsed['message'] ?? '')}`,
+      `Image API error ${bizCode}: ${redactSecrets(parsed['message'] ?? '')}`,
       'UPSTREAM_ERROR',
+      undefined,
+      { bizCode },
     )
   }
 

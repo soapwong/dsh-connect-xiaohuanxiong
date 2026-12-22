@@ -13,6 +13,7 @@ import {
   pruneTempDir,
   XIAOHUANXIONG_IMAGE_TOOL_NAME,
 } from '../src/image-tool.ts'
+import { XiaohuanxiongPoolStore } from '../src/account-pool-store.ts'
 import type { XiaohuanxiongCredential } from '../src/store.ts'
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
@@ -232,5 +233,77 @@ describe('Xiaohuanxiong image generation/edits, MIME sniffing, 30s failure coold
     await pruneTempDir(scratch, 3)
     const remaining = (await readdir(scratch)).sort()
     expect(remaining).toEqual(['img-4.png', 'img-5.png', 'img-6.png'])
+  })
+
+  it('handles HTTP 200 biz code 200109 pool failover and isolates per-account cooldowns in image-tool', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'xhx-img-pool-'))
+    dirs.push(scratch)
+    const outDir = join(scratch, 'out')
+    const poolStore = new XiaohuanxiongPoolStore({ dshHome: join(scratch, 'dsh') })
+
+    const cred1: XiaohuanxiongCredential = {
+      ...makeCred('tok-img-a'),
+      accountId: '100000000011:personal',
+      userId: '100000000011',
+    }
+    const cred2: XiaohuanxiongCredential = {
+      ...makeCred('tok-img-b'),
+      accountId: '100000000012:personal',
+      userId: '100000000012',
+    }
+
+    const seenAuths: string[] = []
+    let candidateList: XiaohuanxiongCredential[] = [cred1, cred2]
+
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      const auth = new Headers(init?.headers).get('authorization') ?? ''
+      seenAuths.push(auth)
+      if (auth === 'Bearer tok-img-a') {
+        return new Response(
+          JSON.stringify({ code: 200109, message: '请求过于频繁，请稍后再试' }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'retry-after': '30' },
+          },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: [{ b64_json: PNG_BYTES.toString('base64') }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    const tool = createXiaohuanxiongImageTool({
+      resolveCredential: async () => cred1,
+      resolveCandidates: async () => candidateList,
+      poolStore,
+      fetcher: mockFetch,
+      outputDir: outDir,
+    })
+
+    // 1. Account 1 returns HTTP 200 biz code 200109 -> records rate-limited on cred1 and fails over to cred2
+    const first = await tool.execute({ prompt: 'raccoon painting' }, {})
+    expect(first['mime']).toBe('image/png')
+    expect(seenAuths).toEqual(['Bearer tok-img-a', 'Bearer tok-img-b'])
+    const state = await poolStore.read()
+    expect(state.probes['100000000011:personal']?.outcome).toBe('rate-limited')
+
+    // 2. Per-account cooldown isolation: cred1 is cooling, but cred2 is NOT blocked
+    candidateList = [cred1, cred2]
+    const second = await tool.execute({ prompt: 'second painting' }, {})
+    expect(second['mime']).toBe('image/png')
+    // cred1 was skipped locally due to per-account cooldown; only cred2 hit upstream
+    expect(seenAuths).toEqual(['Bearer tok-img-a', 'Bearer tok-img-b', 'Bearer tok-img-b'])
+
+    // 3. When only cooling cred1 is available -> fails fast with COOLDOWN without touching upstream
+    candidateList = [cred1]
+    await expect(tool.execute({ prompt: 'blocked on cred1' }, {})).rejects.toMatchObject({
+      code: 'COOLDOWN',
+      status: 429,
+    })
+    expect(seenAuths).toHaveLength(3)
   })
 })

@@ -45,7 +45,7 @@ export type XiaohuanxiongLoginAction =
   | 'token'
 
 export type XiaohuanxiongAccountsAction = 'select' | 'remove' | 'switch-org' | 'refresh-points'
-export type XiaohuanxiongPoolAction = 'test-all' | 'reset-probes' | 'probe-one'
+export type XiaohuanxiongPoolAction = 'test-all' | 'reset-probes' | 'probe-one' | 'clear-probe'
 export type XiaohuanxiongTransferAction = 'export' | 'preview' | 'import'
 
 export function withRouteAction(basePath: string, action: string): string {
@@ -118,6 +118,8 @@ export type XiaohuanxiongProbeOutcome =
   | 'model-unavailable'
   | 'transport-error'
 
+export type XiaohuanxiongRateLimitScope = 'account' | 'model'
+
 export interface XiaohuanxiongPoolProbeView {
   outcome: XiaohuanxiongProbeOutcome
   atMs: number
@@ -127,6 +129,8 @@ export interface XiaohuanxiongPoolProbeView {
   latencyMs?: number
   tps?: number
   message?: string
+  consecutiveRateLimits?: number
+  rateLimitScope?: XiaohuanxiongRateLimitScope
 }
 
 export type XiaohuanxiongPoolExclusionReason =
@@ -162,6 +166,7 @@ export interface XiaohuanxiongWebPool {
   creditFloor: number
   activeAccountId?: string
   lastRoutedAccountId?: string
+  earliestRetryAtMs?: number
   accounts: readonly XiaohuanxiongWebPoolMember[]
 }
 
@@ -276,20 +281,30 @@ export interface XiaohuanxiongWebFeatures {
   creditPosition: XiaohuanxiongCreditPosition
   showTurnPoints: boolean
   catalogRefreshHours: number
+  rateLimitShield?: boolean
+}
+
+export interface XiaohuanxiongWebPointsAccountRow {
+  accountId: string
+  userName?: string
+  officeIdentity: string
+  orgName?: string
+  isActive: boolean
+  points?: XiaohuanxiongPointsBalance
+  probe?: XiaohuanxiongPoolProbeView
+  eligible?: boolean
+  exclusion?: XiaohuanxiongPoolExclusionReason
+  retryAtMs?: number
+  expiresAtMs?: number
+  isIamToken?: boolean
 }
 
 export interface XiaohuanxiongWebPointsSnapshot {
   activeAccountId?: string
+  accountMode?: XiaohuanxiongAccountMode
   points?: XiaohuanxiongPointsBalance
   recentBills?: readonly XiaohuanxiongBillItem[]
-  accounts?: readonly {
-    accountId: string
-    userName?: string
-    officeIdentity: string
-    orgName?: string
-    isActive: boolean
-    points?: XiaohuanxiongPointsBalance
-  }[]
+  accounts?: readonly XiaohuanxiongWebPointsAccountRow[]
   fetchedAtMs: number
 }
 

@@ -20,6 +20,7 @@ export interface PoolMemberInput {
   inPool: boolean
   points?: XiaohuanxiongPointsBalance | undefined
   probe?: XiaohuanxiongPoolProbeView | undefined
+  inFlight?: number | undefined
 }
 
 export interface RankedPoolMember extends PoolMemberInput {
@@ -106,6 +107,12 @@ export function exclusionOf(
   }
 
   if (probe.outcome === 'rate-limited') {
+    if (
+      probe.rateLimitScope === 'model' &&
+      (modelId === undefined || probe.modelId !== modelId)
+    ) {
+      return {}
+    }
     if (probe.retryAtMs !== undefined && nowMs >= probe.retryAtMs) {
       return {}
     }
@@ -195,10 +202,14 @@ export function rankPool(
   return annotated.sort((a, b) => {
     if (a.eligible !== b.eligible) return a.eligible ? -1 : 1
     if (a.eligible && b.eligible) {
+      const aInFlight = Math.max(0, a.inFlight ?? 0)
+      const bInFlight = Math.max(0, b.inFlight ?? 0)
       if (strategy === 'daily-first') {
         const aHasDaily = a.points !== undefined && a.points.dailyPoints > 0 ? 1 : 0
         const bHasDaily = b.points !== undefined && b.points.dailyPoints > 0 ? 1 : 0
         if (aHasDaily !== bHasDaily) return bHasDaily - aHasDaily
+
+        if (aInFlight !== bInFlight) return aInFlight - bInFlight
 
         if (options.lastRoutedAccountId !== undefined) {
           if (a.accountId === options.lastRoutedAccountId && b.accountId !== options.lastRoutedAccountId) {
@@ -223,6 +234,8 @@ export function rankPool(
         const bPts = b.points?.availablePoints ?? -1
         if (aPts !== bPts) return bPts - aPts
       } else {
+        if (aInFlight !== bInFlight) return aInFlight - bInFlight
+
         if (options.lastRoutedAccountId !== undefined) {
           if (a.accountId === options.lastRoutedAccountId && b.accountId !== options.lastRoutedAccountId) {
             return -1

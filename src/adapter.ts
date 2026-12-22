@@ -550,7 +550,14 @@ export function createXiaohuanxiongAdapter(
           provider: providerId,
           displayName,
           streamIdleTimeoutMs: XIAOHUANXIONG_STREAM_IDLE_TIMEOUT_MS,
-          retryPolicy: resolveRetryPolicy(undefined, 'dsh-connect-xiaohuanxiong retryPolicy'),
+          retryPolicy: resolveRetryPolicy(
+            {
+              mode: 'normal',
+              maxRetries: 2,
+              backoff: { initialDelayMs: 2_000, maxDelayMs: 30_000, jitterRatio: 0.2 },
+            },
+            'dsh-connect-xiaohuanxiong retryPolicy',
+          ),
           configuredMaxTokens: new Map(),
           modelErrors: new Map(),
           reasoning: 'minimal',

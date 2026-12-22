@@ -49,10 +49,12 @@ import {
   type XiaohuanxiongAccountMode,
   type XiaohuanxiongBillItem,
   type XiaohuanxiongPointsBalance,
+  type XiaohuanxiongPoolProbeView,
   type XiaohuanxiongPoolStrategy,
   type XiaohuanxiongProbeResponse,
   type XiaohuanxiongWebAccountSummary,
   type XiaohuanxiongWebFeatures,
+  type XiaohuanxiongWebPointsAccountRow,
   type XiaohuanxiongWebPointsSnapshot,
   type XiaohuanxiongWebPool,
   type XiaohuanxiongWebPoolMember,
@@ -107,6 +109,7 @@ const DEFAULT_FEATURES: XiaohuanxiongWebFeatures = {
   creditPosition: 'composer',
   showTurnPoints: true,
   catalogRefreshHours: DEFAULT_CATALOG_REFRESH_HOURS,
+  rateLimitShield: true,
 }
 
 interface AccountPointsCacheEntry {
@@ -284,6 +287,7 @@ async function resolveActivePointsAndBills(
   poolStore: XiaohuanxiongPoolStore,
   cachedPoolPoints: XiaohuanxiongPointsBalance | undefined,
   forceRefresh: boolean,
+  activeProbe?: XiaohuanxiongPoolProbeView,
 ): Promise<{
   points?: XiaohuanxiongPointsBalance
   recentBills?: readonly XiaohuanxiongBillItem[]
@@ -292,11 +296,17 @@ async function resolveActivePointsAndBills(
   const entry = cache.get(activeAccountId)
   const nowMs = Date.now()
 
-  if (!forceRefresh && entry !== undefined && nowMs - entry.attemptedAtMs < POINTS_CACHE_TTL_MS) {
-    const points = entry.points ?? cachedPoolPoints
+  const isCooling =
+    !forceRefresh &&
+    activeProbe?.outcome === 'rate-limited' &&
+    activeProbe.retryAtMs !== undefined &&
+    nowMs < activeProbe.retryAtMs
+
+  if (isCooling || (!forceRefresh && entry !== undefined && nowMs - entry.attemptedAtMs < POINTS_CACHE_TTL_MS)) {
+    const points = entry?.points ?? cachedPoolPoints
     return {
       ...(points === undefined ? {} : { points }),
-      ...(entry.recentBills === undefined ? {} : { recentBills: entry.recentBills }),
+      ...(entry?.recentBills === undefined ? {} : { recentBills: entry.recentBills }),
     }
   }
 
@@ -365,6 +375,7 @@ export async function buildXiaohuanxiongWebStatus(
       poolStore,
       poolState.points[activeAccountId],
       false,
+      poolState.probes[activeAccountId],
     )
     activePoints = resolved.points
     recentBills = resolved.recentBills
@@ -455,6 +466,17 @@ export async function buildXiaohuanxiongWebStatus(
     ...(item.probe === undefined ? {} : { probe: item.probe }),
   }))
 
+  const anyEligible = poolMembers.some(m => m.eligible)
+  let earliestRetryAtMs: number | undefined
+  if (!anyEligible) {
+    const retryTimes = poolMembers
+      .filter(m => m.inPool && m.retryAtMs !== undefined && m.retryAtMs > nowMs)
+      .map(m => m.retryAtMs!)
+    if (retryTimes.length > 0) {
+      earliestRetryAtMs = Math.min(...retryTimes)
+    }
+  }
+
   const pool: XiaohuanxiongWebPool = {
     mode,
     strategy,
@@ -466,6 +488,7 @@ export async function buildXiaohuanxiongWebStatus(
     ...(poolState.lastRoutedAccountId === undefined
       ? {}
       : { lastRoutedAccountId: poolState.lastRoutedAccountId }),
+    ...(earliestRetryAtMs === undefined ? {} : { earliestRetryAtMs }),
     accounts: poolMembers,
   }
 
@@ -771,13 +794,50 @@ export function registerXiaohuanxiongStatusRoutes(
           recentBills = active.recentBills
         }
 
-        const snapshotAccounts = accounts.map(cred => {
+        const nowForPoints = Date.now()
+        const excludedSet = new Set(deps.poolExcludedAccountIds?.() ?? [])
+        const creditFloor = Math.max(0, deps.poolCreditFloor?.() ?? 0)
+        const mode: XiaohuanxiongAccountMode = deps.accountMode?.() ?? 'manual'
+        const strategy: XiaohuanxiongPoolStrategy = deps.poolStrategy?.() ?? 'daily-first'
+
+        const memberInputs: PoolMemberInput[] = accounts.map(cred => {
           const aid = idOf(cred)
           const bal =
             refreshedMap[aid] ??
             (aid === activeAccountId ? points : undefined) ??
             cache.get(aid)?.points ??
             poolState.points[aid]
+          const probe = poolState.probes[aid]
+          return {
+            accountId: aid,
+            credential: cred,
+            inPool: !excludedSet.has(aid),
+            ...(bal === undefined ? {} : { points: bal }),
+            ...(probe === undefined ? {} : { probe }),
+          }
+        })
+        const rankedById = new Map(
+          rankPool(memberInputs, {
+            strategy,
+            creditFloor,
+            ...(poolState.lastRoutedAccountId !== undefined
+              ? { lastRoutedAccountId: poolState.lastRoutedAccountId }
+              : activeAccountId !== undefined
+                ? { lastRoutedAccountId: activeAccountId }
+                : {}),
+            nowMs: nowForPoints,
+          }).map(item => [item.accountId, item]),
+        )
+
+        const snapshotAccounts: XiaohuanxiongWebPointsAccountRow[] = accounts.map(cred => {
+          const aid = idOf(cred)
+          const bal =
+            refreshedMap[aid] ??
+            (aid === activeAccountId ? points : undefined) ??
+            cache.get(aid)?.points ??
+            poolState.points[aid]
+          const probe = poolState.probes[aid]
+          const ranked = rankedById.get(aid)
           return {
             accountId: aid,
             ...(cred.userName === undefined ? {} : { userName: cred.userName }),
@@ -785,11 +845,18 @@ export function registerXiaohuanxiongStatusRoutes(
             ...(cred.orgName === undefined ? {} : { orgName: cred.orgName }),
             isActive: aid === activeAccountId,
             ...(bal === undefined ? {} : { points: bal }),
+            ...(probe === undefined ? {} : { probe }),
+            ...(ranked === undefined ? {} : { eligible: ranked.eligible }),
+            ...(ranked?.exclusion === undefined ? {} : { exclusion: ranked.exclusion }),
+            ...(ranked?.retryAtMs === undefined ? {} : { retryAtMs: ranked.retryAtMs }),
+            ...(cred.expiresAtSec === undefined ? {} : { expiresAtMs: cred.expiresAtSec * 1000 }),
+            isIamToken: cred.isIamToken,
           }
         })
 
         const snapshot: XiaohuanxiongWebPointsSnapshot = {
           ...(activeAccountId === undefined ? {} : { activeAccountId }),
+          accountMode: mode,
           ...(points === undefined ? {} : { points }),
           ...(recentBills === undefined ? {} : { recentBills }),
           accounts: snapshotAccounts,
@@ -979,17 +1046,22 @@ export function registerXiaohuanxiongStatusRoutes(
       },
     })
 
-    // 8. Account pool probe & reset (`?action=test-all|probe-one|reset-probes`)
+    // 8. Account pool probe & reset (`?action=test-all|probe-one|reset-probes|clear-probe`)
     mount({
       path: XIAOHUANXIONG_POOL_PATH,
       method: 'POST',
       handler: async (req, res) => {
         const action = routeActionOf(req.url ?? '')
-        if (action !== 'test-all' && action !== 'probe-one' && action !== 'reset-probes') {
+        if (
+          action !== 'test-all' &&
+          action !== 'probe-one' &&
+          action !== 'reset-probes' &&
+          action !== 'clear-probe'
+        ) {
           sendJson(res, 400, {
             ok: false,
             error:
-              "Missing or invalid ?action= (expected 'test-all', 'probe-one', or 'reset-probes')",
+              "Missing or invalid ?action= (expected 'test-all', 'probe-one', 'reset-probes', or 'clear-probe')",
           })
           return
         }
@@ -1008,6 +1080,18 @@ export function registerXiaohuanxiongStatusRoutes(
           await poolStore.resetProbes()
           const status = await buildXiaohuanxiongWebStatus(deps)
           sendJson(res, 200, { ok: true, status })
+          return
+        }
+
+        if (action === 'clear-probe') {
+          const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
+          if (accountId === '') {
+            sendJson(res, 400, { ok: false, error: 'accountId is required' })
+            return
+          }
+          await poolStore.clearProbe(accountId)
+          const status = await buildXiaohuanxiongWebStatus(deps)
+          sendJson(res, 200, { ok: true, accountId, status })
           return
         }
 

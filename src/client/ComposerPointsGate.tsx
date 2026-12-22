@@ -84,5 +84,6 @@ export function ComposerPointsGate(props: ComposerPointsGateProps): JSX.Element 
     t,
     provider: XIAOHUANXIONG_PROVIDER,
     position: position ?? 'composer',
+    settingsScope,
   })
 }

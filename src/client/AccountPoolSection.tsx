@@ -24,7 +24,7 @@ import {
   type XiaohuanxiongWebPool,
   type XiaohuanxiongWebStatus,
 } from '../status-paths.ts'
-import { formatPointsCount } from './ComposerPoints.tsx'
+import { formatCountdown, formatPointsCount } from './ComposerPoints.tsx'
 import type { XiaohuanxiongSettingsKey } from './locales.ts'
 import { resolveRequestUrl } from './request-url.ts'
 import { isScopeWritable, writeSettingField, type SettingsScopeLike } from './settings-scope.ts'
@@ -166,18 +166,6 @@ const STYLES: Readonly<Record<string, CSSProperties>> = {
   },
 }
 
-function formatCooldownRemaining(retryAtMs: number | undefined): string | undefined {
-  if (retryAtMs === undefined) return undefined
-  const diffMs = retryAtMs - Date.now()
-  if (diffMs <= 0) return undefined
-  const mins = Math.ceil(diffMs / 60_000)
-  if (mins >= 60) {
-    const hours = Math.ceil(mins / 60)
-    return `${hours}h`
-  }
-  return `${mins}m`
-}
-
 function exclusionLabel(
   t: AccountPoolSectionProps['t'],
   reason: XiaohuanxiongPoolExclusionReason,
@@ -189,17 +177,25 @@ function exclusionLabel(
 function probeSummaryText(
   t: AccountPoolSectionProps['t'],
   probe: XiaohuanxiongPoolProbeView | undefined,
+  retryAtMs: number | undefined,
+  nowMs: number,
 ): string {
   if (probe === undefined) return t('pool.untested')
   const outcomeKey = `pool.outcome.${probe.outcome}` as XiaohuanxiongSettingsKey
-  const parts: string[] = [t(outcomeKey)]
+  const outcomeText =
+    probe.outcome === 'rate-limited' &&
+    probe.consecutiveRateLimits !== undefined &&
+    probe.consecutiveRateLimits > 1
+      ? `${t(outcomeKey)} ×${probe.consecutiveRateLimits}`
+      : t(outcomeKey)
+  const parts: string[] = [outcomeText]
   if (probe.latencyMs !== undefined && Number.isFinite(probe.latencyMs)) {
     parts.push(`${Math.round(probe.latencyMs)}ms`)
   }
   if (probe.tps !== undefined && Number.isFinite(probe.tps) && probe.tps > 0) {
     parts.push(`${probe.tps.toFixed(1)} tok/s`)
   }
-  const cooldown = formatCooldownRemaining(probe.retryAtMs)
+  const cooldown = formatCountdown(retryAtMs ?? probe.retryAtMs, nowMs)
   if (cooldown !== undefined) {
     parts.push(`⏳ ${cooldown}`)
   }
@@ -215,6 +211,9 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
   )
   const [testing, setTesting] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const [probingId, setProbingId] = useState<string | undefined>(undefined)
+  const [clearingId, setClearingId] = useState<string | undefined>(undefined)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null)
   const mountedRef = useRef(true)
 
@@ -232,6 +231,37 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
   useEffect(() => {
     setSelectedProbeModel(pool.targetModelId ?? '')
   }, [pool.targetModelId])
+
+  const hasAnyActiveCooldown =
+    (pool.earliestRetryAtMs !== undefined && pool.earliestRetryAtMs > nowMs) ||
+    pool.accounts.some(m => {
+      const retry = m.retryAtMs ?? m.probe?.retryAtMs
+      return retry !== undefined && retry > nowMs
+    })
+
+  useEffect(() => {
+    if (!hasAnyActiveCooldown) return undefined
+    setNowMs(Date.now())
+    const timer = setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    const handle = timer as unknown as { unref?: () => void }
+    handle.unref?.()
+    return () => {
+      clearInterval(timer)
+    }
+  }, [hasAnyActiveCooldown])
+
+  const inPoolMembers = pool.accounts.filter(m => m.inPool)
+  const eligibleCount = inPoolMembers.filter(m => m.eligible).length
+  const computedEarliestRetryAtMs =
+    pool.earliestRetryAtMs ??
+    inPoolMembers
+      .map(m => m.retryAtMs ?? m.probe?.retryAtMs)
+      .filter((v): v is number => v !== undefined && v > nowMs)
+      .sort((a, b) => a - b)[0]
+  const earliestRetryText = formatCountdown(computedEarliestRetryAtMs, nowMs)
+  const allCooling = inPoolMembers.length > 0 && eligibleCount === 0 && earliestRetryText !== undefined
 
   const hasExplicitModel = selectedProbeModel.trim() !== ''
   const hasAutoFreeModel =
@@ -368,6 +398,92 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
       }
     } finally {
       if (mountedRef.current) setResetting(false)
+    }
+  }
+
+  const handleProbeOne = async (accountId: string): Promise<void> => {
+    if (testing || resetting || busy || probingId !== undefined || clearingId !== undefined || !canRunBatchTest) return
+    setProbingId(accountId)
+    setNotice(null)
+    try {
+      const payload = {
+        accountId,
+        ...(hasExplicitModel ? { model: selectedProbeModel.trim() } : {}),
+      }
+      const res = await fetch(
+        resolveRequestUrl(withRouteAction(XIAOHUANXIONG_POOL_PATH, 'probe-one')),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify(payload),
+        },
+      )
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        probe?: XiaohuanxiongPoolProbeView
+        error?: string
+        status?: XiaohuanxiongWebStatus
+      }
+      if (!mountedRef.current) return
+      if (!res.ok || body.ok === false) {
+        throw new Error(body.error ?? `HTTP ${res.status}`)
+      }
+      const outcomeText =
+        body.probe !== undefined
+          ? t(`pool.outcome.${body.probe.outcome}` as XiaohuanxiongSettingsKey)
+          : 'OK'
+      setNotice({
+        tone: body.probe?.outcome === 'ok' ? 'ok' : 'err',
+        text: `${t('pool.probeOne')} (${accountId}): ${outcomeText}`,
+      })
+      await onStatusUpdate(body.status)
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setNotice({
+          tone: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (mountedRef.current) setProbingId(undefined)
+    }
+  }
+
+  const handleClearProbe = async (accountId: string): Promise<void> => {
+    if (testing || resetting || busy || probingId !== undefined || clearingId !== undefined) return
+    setClearingId(accountId)
+    setNotice(null)
+    try {
+      const res = await fetch(
+        resolveRequestUrl(withRouteAction(XIAOHUANXIONG_POOL_PATH, 'clear-probe')),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ accountId }),
+        },
+      )
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+        status?: XiaohuanxiongWebStatus
+      }
+      if (!mountedRef.current) return
+      if (!res.ok || body.ok === false) {
+        throw new Error(body.error ?? `HTTP ${res.status}`)
+      }
+      setNotice({ tone: 'ok', text: `${t('pool.clearProbe')}: ${accountId}` })
+      await onStatusUpdate(body.status)
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setNotice({
+          tone: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (mountedRef.current) setClearingId(undefined)
     }
   }
 
@@ -528,6 +644,14 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
         t('pool.resetProbes'),
       ),
     ),
+    // All-cooling summary banner
+    allCooling
+      ? h(
+          'div',
+          { style: STYLES['warnBanner'], role: 'status' },
+          `⏳ ${t('pool.allCoolingBanner', { time: earliestRetryText })}`,
+        )
+      : null,
     // Honest warning when auto-free resolves to nothing
     !canRunBatchTest
       ? h('div', { style: STYLES['warnBanner'] }, t('pool.probeNoFreeHint'))
@@ -567,6 +691,7 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
               h('th', { style: STYLES['th'] }, t('pool.col.points')),
               h('th', { style: STYLES['th'] }, t('pool.col.probe')),
               h('th', { style: STYLES['th'] }, t('pool.col.eligibility')),
+              h('th', { style: STYLES['th'] }, t('pool.col.actions')),
             ),
           ),
           h(
@@ -579,6 +704,10 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
                 (member.officeIdentity === 'personal'
                   ? t('accounts.personal')
                   : member.officeIdentity)
+              const memberRetryAtMs = member.retryAtMs ?? member.probe?.retryAtMs
+              const memberCooling = memberRetryAtMs !== undefined && memberRetryAtMs > nowMs
+              const showClearProbe =
+                (member.probe !== undefined && member.probe.outcome !== 'ok') || memberCooling
               const probeBadgeStyle =
                 member.probe === undefined
                   ? STYLES['badgeInfo']
@@ -637,7 +766,11 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
                 h(
                   'td',
                   { style: STYLES['td'], title: member.probe?.message },
-                  h('span', { style: probeBadgeStyle }, probeSummaryText(t, member.probe)),
+                  h(
+                    'span',
+                    { style: probeBadgeStyle },
+                    probeSummaryText(t, member.probe, member.retryAtMs, nowMs),
+                  ),
                 ),
                 h(
                   'td',
@@ -651,6 +784,47 @@ export function AccountPoolSection(props: AccountPoolSectionProps): JSX.Element 
                           ? exclusionLabel(t, member.exclusion)
                           : '—',
                       ),
+                ),
+                h(
+                  'td',
+                  { style: STYLES['td'] },
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled:
+                          testing ||
+                          resetting ||
+                          busy ||
+                          probingId !== undefined ||
+                          clearingId !== undefined ||
+                          !canRunBatchTest,
+                        style: { ...STYLES['btnSecondary'], padding: '3px 8px', fontSize: '11px' },
+                        onClick: () => void handleProbeOne(member.accountId),
+                      },
+                      probingId === member.accountId ? t('pool.probingOne') : t('pool.probeOne'),
+                    ),
+                    showClearProbe
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled:
+                              testing ||
+                              resetting ||
+                              busy ||
+                              probingId !== undefined ||
+                              clearingId !== undefined,
+                            style: { ...STYLES['btnSecondary'], padding: '3px 8px', fontSize: '11px' },
+                            onClick: () => void handleClearProbe(member.accountId),
+                          },
+                          clearingId === member.accountId ? t('pool.clearingProbe') : t('pool.clearProbe'),
+                        )
+                      : null,
+                  ),
                 ),
               )
             }),

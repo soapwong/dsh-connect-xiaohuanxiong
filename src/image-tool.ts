@@ -7,7 +7,8 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { FetchLike } from './auth.ts'
+import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
+import { isXiaohuanxiongPoolRoutingError, type FetchLike } from './auth.ts'
 import {
   generateXiaohuanxiongImage,
   MAX_INPUT_IMAGE_BYTES,
@@ -15,7 +16,8 @@ import {
   sniffImageMime,
   XiaohuanxiongImageError,
 } from './image-gen.ts'
-import type { XiaohuanxiongCredential } from './store.ts'
+import { outcomeOfFailure } from './probe.ts'
+import { canonicalAccountId, type XiaohuanxiongCredential } from './store.ts'
 
 export const XIAOHUANXIONG_IMAGE_TOOL_NAME = 'xiaohuanxiong_draw_image'
 const IMAGE_TOOL_TIMEOUT_MS = 180_000
@@ -41,7 +43,10 @@ export interface ImageToolDefinition {
 
 export interface XiaohuanxiongImageToolDeps {
   resolveCredential(): Promise<XiaohuanxiongCredential>
+  resolveCandidates?(): Promise<XiaohuanxiongCredential[]>
   refreshToken?(credential: XiaohuanxiongCredential): Promise<XiaohuanxiongCredential>
+  poolStore?: XiaohuanxiongPoolStore
+  rateLimitShield?: () => boolean
   origin?: () => string | undefined
   fetcher?: FetchLike | undefined
   outputDir?: string | undefined
@@ -67,7 +72,7 @@ export async function pruneTempDir(dir: string, keep = TEMP_MEDIA_KEEP): Promise
 
 export function createXiaohuanxiongImageTool(deps: XiaohuanxiongImageToolDeps): ImageToolDefinition {
   const outputDir = deps.outputDir ?? join(tmpdir(), 'dsh-connect-xiaohuanxiong-images')
-  let cooldownUntilMs = 0
+  const cooldownUntilByAccount = new Map<string, number>()
 
   return {
     name: XIAOHUANXIONG_IMAGE_TOOL_NAME,
@@ -119,14 +124,6 @@ export function createXiaohuanxiongImageTool(deps: XiaohuanxiongImageToolDeps): 
     },
     timeoutMs: IMAGE_TOOL_TIMEOUT_MS,
     async execute(args: unknown, exec: { readonly signal?: AbortSignal }): Promise<Record<string, unknown>> {
-      const now = Date.now()
-      if (now < cooldownUntilMs) {
-        const waitSec = Math.ceil((cooldownUntilMs - now) / 1000)
-        throw new XiaohuanxiongImageError(
-          `Image tool cooling down after prior error (${waitSec}s remaining)`,
-          'COOLDOWN',
-        )
-      }
       const obj = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
       const prompt = typeof obj['prompt'] === 'string' ? obj['prompt'].trim() : ''
       if (prompt === '') {
@@ -156,34 +153,156 @@ export function createXiaohuanxiongImageTool(deps: XiaohuanxiongImageToolDeps): 
         }
       }
 
-      let cred = await deps.resolveCredential()
-      let generated
+      let candidates: XiaohuanxiongCredential[]
       try {
-        generated = await generateXiaohuanxiongImage(
-          cred,
-          { prompt, size, inputImage },
-          {
-            origin: deps.origin?.(),
-            fetcher: deps.fetcher,
-            signal: exec.signal,
-          },
-        )
+        candidates = deps.resolveCandidates
+          ? await deps.resolveCandidates()
+          : [await deps.resolveCredential()]
       } catch (err: unknown) {
-        if (err instanceof XiaohuanxiongImageError && err.status === 401 && deps.refreshToken) {
-          cred = await deps.refreshToken(cred)
-          generated = await generateXiaohuanxiongImage(
-            cred,
-            { prompt, size, inputImage },
-            {
-              origin: deps.origin?.(),
-              fetcher: deps.fetcher,
-              signal: exec.signal,
-            },
+        if (isXiaohuanxiongPoolRoutingError(err) && err.code === 'POOL_ALL_COOLING') {
+          const waitSec = Math.max(1, Math.ceil((err.retryAfterMs ?? 90_000) / 1000))
+          throw new XiaohuanxiongImageError(
+            `Image tool cooling down: all pool accounts are rate-limited (${waitSec}s remaining). Do not retry immediately.`,
+            'COOLDOWN',
+            429,
+            { ...(err.retryAfterMs === undefined ? {} : { retryAfterMs: err.retryAfterMs }) },
           )
-        } else {
-          cooldownUntilMs = Date.now() + FAILURE_COOLDOWN_MS
-          throw err
         }
+        throw err
+      }
+
+      const now = Date.now()
+      const readyCandidates: XiaohuanxiongCredential[] = []
+      let earliestCooldownMs: number | undefined
+      for (const candidate of candidates) {
+        const aid = canonicalAccountId(candidate)
+        const until = cooldownUntilByAccount.get(aid)
+        if (until !== undefined && now < until) {
+          earliestCooldownMs = earliestCooldownMs === undefined ? until : Math.min(earliestCooldownMs, until)
+          continue
+        }
+        if (until !== undefined && now >= until) {
+          cooldownUntilByAccount.delete(aid)
+        }
+        readyCandidates.push(candidate)
+      }
+
+      if (readyCandidates.length === 0) {
+        const remainingMs = Math.max(1_000, (earliestCooldownMs ?? now + FAILURE_COOLDOWN_MS) - now)
+        const waitSec = Math.max(1, Math.ceil(remainingMs / 1000))
+        throw new XiaohuanxiongImageError(
+          `Image tool cooling down after prior error (${waitSec}s remaining). Do not retry until cooldown expires.`,
+          'COOLDOWN',
+          429,
+          { retryAfterMs: remainingMs },
+        )
+      }
+
+      const maxAttempts = Math.min(5, readyCandidates.length)
+      const shieldEnabled = deps.rateLimitShield?.() !== false
+      let generated
+      let lastError: unknown
+
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        let cred = readyCandidates[attempt]!
+        const accountId = canonicalAccountId(cred)
+        try {
+          try {
+            generated = await generateXiaohuanxiongImage(
+              cred,
+              { prompt, size, inputImage },
+              {
+                origin: deps.origin?.(),
+                fetcher: deps.fetcher,
+                signal: exec.signal,
+              },
+            )
+          } catch (err: unknown) {
+            if (
+              err instanceof XiaohuanxiongImageError &&
+              (err.code === 'AUTH' || err.status === 401) &&
+              deps.refreshToken
+            ) {
+              cred = await deps.refreshToken(cred)
+              generated = await generateXiaohuanxiongImage(
+                cred,
+                { prompt, size, inputImage },
+                {
+                  origin: deps.origin?.(),
+                  fetcher: deps.fetcher,
+                  signal: exec.signal,
+                },
+              )
+            } else {
+              throw err
+            }
+          }
+
+          cooldownUntilByAccount.delete(accountId)
+          if (deps.poolStore) {
+            const heal =
+              typeof deps.poolStore.recordSuccess === 'function'
+                ? deps.poolStore.recordSuccess(accountId)
+                : deps.poolStore.recordLastRouted(accountId)
+            await heal.catch(() => undefined)
+          }
+          break
+        } catch (err: unknown) {
+          lastError = err
+          const isAbort = exec.signal?.aborted || (err as { name?: unknown } | null)?.name === 'AbortError'
+          if (isAbort) throw err
+
+          const retryAfterMs = err instanceof XiaohuanxiongImageError ? err.retryAfterMs : undefined
+          const cooldownMs = retryAfterMs ?? FAILURE_COOLDOWN_MS
+          cooldownUntilByAccount.set(accountId, Date.now() + cooldownMs)
+
+          if (deps.poolStore && err instanceof XiaohuanxiongImageError) {
+            const prevState = await deps.poolStore.read().catch(() => undefined)
+            const status =
+              err.status ?? (err.code === 'AUTH' ? 401 : err.code === 'RATE_LIMIT' ? 429 : 502)
+            const failed = outcomeOfFailure({
+              status,
+              bizCode: err.bizCode,
+              message: err.message,
+              retryAfterMs,
+              prevProbe: prevState?.probes[accountId],
+              progressiveBackoff: shieldEnabled,
+            })
+            if (failed.outcome !== undefined) {
+              await deps.poolStore
+                .recordProbe(accountId, {
+                  outcome: failed.outcome,
+                  atMs: Date.now(),
+                  source: 'live-request',
+                  ...(failed.retryAtMs === undefined ? {} : { retryAtMs: failed.retryAtMs }),
+                  ...(failed.consecutiveRateLimits === undefined
+                    ? {}
+                    : { consecutiveRateLimits: failed.consecutiveRateLimits }),
+                  ...(failed.rateLimitScope === undefined
+                    ? {}
+                    : { rateLimitScope: failed.rateLimitScope }),
+                  message: failed.message,
+                })
+                .catch(() => undefined)
+            }
+          }
+
+          const retryableOnAnotherAccount =
+            attempt + 1 < maxAttempts &&
+            err instanceof XiaohuanxiongImageError &&
+            (err.code === 'RATE_LIMIT' ||
+              err.code === 'AUTH' ||
+              err.status === 429 ||
+              err.status === 401 ||
+              (err.status !== undefined && err.status >= 500))
+          if (!retryableOnAnotherAccount) {
+            throw err
+          }
+        }
+      }
+
+      if (generated === undefined) {
+        throw lastError ?? new XiaohuanxiongImageError('Image generation failed', 'UPSTREAM_ERROR')
       }
 
       await mkdir(outputDir, { recursive: true })

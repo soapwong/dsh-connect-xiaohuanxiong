@@ -7,12 +7,17 @@
  * (`web_search`).
  */
 
+import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
 import {
+  AUTH_REJECT_CODES,
   buildClientMetadataHeaders,
+  isXiaohuanxiongPoolRoutingError,
   XIAOHUANXIONG_DEFAULT_ORIGIN,
   type FetchLike,
 } from './auth.ts'
+import { outcomeOfFailure } from './probe.ts'
 import { canonicalAccountId, redactSecrets, type XiaohuanxiongCredential } from './store.ts'
+import { parseUpstreamRetryAfterMs, RATE_LIMIT_BIZ_CODE } from './upstream.ts'
 import { XIAOHUANXIONG_CONNECT_VERSION } from './version.ts'
 
 export const XIAOHUANXIONG_SEARCH_PROVIDER_ID = 'dsh-connect-xiaohuanxiong-search'
@@ -53,7 +58,10 @@ export interface WebSearchResultLike {
 
 export interface XiaohuanxiongSearchDeps {
   resolveCredential(): Promise<XiaohuanxiongCredential>
+  resolveCandidates?(): Promise<XiaohuanxiongCredential[]>
   refreshToken?(credential: XiaohuanxiongCredential): Promise<XiaohuanxiongCredential>
+  poolStore?: XiaohuanxiongPoolStore
+  rateLimitShield?: () => boolean
   isSignedIn?(): Promise<boolean> | boolean
   origin?: () => string | undefined
   fetcher?: FetchLike | undefined
@@ -63,12 +71,21 @@ export interface XiaohuanxiongSearchDeps {
 export class XiaohuanxiongWebSearchError extends Error {
   readonly code: string
   readonly status?: number
+  readonly bizCode?: number
+  readonly retryAfterMs?: number
 
-  constructor(message: string, code: string, status?: number) {
+  constructor(
+    message: string,
+    code: string,
+    status?: number,
+    details?: { bizCode?: number; retryAfterMs?: number },
+  ) {
     super(message)
     this.name = 'XiaohuanxiongWebSearchError'
     this.code = code
     if (status !== undefined) this.status = status
+    if (details?.bizCode !== undefined) this.bizCode = details.bizCode
+    if (details?.retryAfterMs !== undefined) this.retryAfterMs = details.retryAfterMs
   }
 }
 
@@ -195,6 +212,35 @@ export function parseMcpWebSearchResult(
   }
 }
 
+function assertNoBizError(
+  envelope: Record<string, unknown>,
+  headers: Headers,
+  rawText: string,
+): void {
+  const code = typeof envelope['code'] === 'number' ? envelope['code'] : undefined
+  if (code === undefined || code === 0) return
+  const msg = redactSecrets(envelope['message'] ?? envelope['msg'] ?? '')
+  const retryAfterMs = parseUpstreamRetryAfterMs(headers, envelope, rawText)
+  if (AUTH_REJECT_CODES.has(code)) {
+    throw new XiaohuanxiongWebSearchError(
+      `MCP web_search auth error ${code}: ${msg}`,
+      'AUTH',
+      401,
+      { bizCode: code },
+    )
+  }
+  if (code === RATE_LIMIT_BIZ_CODE) {
+    const delayMs = retryAfterMs ?? 90_000
+    const waitSec = Math.max(1, Math.ceil(delayMs / 1000))
+    throw new XiaohuanxiongWebSearchError(
+      `MCP web_search rate limited (${code}, retry after ${waitSec}s): ${msg}`,
+      'RATE_LIMIT',
+      429,
+      { bizCode: code, retryAfterMs: delayMs },
+    )
+  }
+}
+
 export function createXiaohuanxiongSearchProvider(
   deps: XiaohuanxiongSearchDeps,
 ): WebSearchProviderLike {
@@ -231,12 +277,36 @@ export function createXiaohuanxiongSearchProvider(
       signal: signal ?? AbortSignal.timeout(15_000),
     })
     const text = await res.text()
+    let parsedMaybe: Record<string, unknown> | undefined
+    try {
+      const p = JSON.parse(text) as unknown
+      if (typeof p === 'object' && p !== null && !Array.isArray(p)) {
+        parsedMaybe = p as Record<string, unknown>
+      }
+    } catch {
+      parsedMaybe = undefined
+    }
     if (!res.ok) {
+      const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsedMaybe, text)
+      const bizCode = typeof parsedMaybe?.['code'] === 'number' ? parsedMaybe['code'] : undefined
+      const isAuth = res.status === 401 || (bizCode !== undefined && AUTH_REJECT_CODES.has(bizCode))
+      const isRateLimit = res.status === 429 || bizCode === RATE_LIMIT_BIZ_CODE
+      const waitHint =
+        isRateLimit && retryAfterMs !== undefined
+          ? ` (retry after ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s)`
+          : ''
       throw new XiaohuanxiongWebSearchError(
-        `MCP initialize HTTP ${res.status}: ${redactSecrets(text).slice(0, 200)}`,
-        res.status === 401 ? 'AUTH' : 'HTTP_ERROR',
-        res.status,
+        `MCP initialize HTTP ${res.status}${waitHint}: ${redactSecrets(text).slice(0, 200)}`,
+        isAuth ? 'AUTH' : isRateLimit ? 'RATE_LIMIT' : 'HTTP_ERROR',
+        isAuth ? 401 : isRateLimit ? 429 : res.status,
+        {
+          ...(bizCode === undefined ? {} : { bizCode }),
+          ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+        },
       )
+    }
+    if (parsedMaybe !== undefined) {
+      assertNoBizError(parsedMaybe, res.headers, text)
     }
     const sid = res.headers.get('mcp-session-id')
     if (!sid) {
@@ -296,13 +366,37 @@ export function createXiaohuanxiongSearchProvider(
 
     const bodyText = await res.text()
     if (!res.ok) {
+      let parsedErr: unknown
+      try {
+        parsedErr = JSON.parse(bodyText)
+      } catch {
+        parsedErr = undefined
+      }
+      const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsedErr, bodyText)
+      const bizCode =
+        typeof parsedErr === 'object' &&
+        parsedErr !== null &&
+        typeof (parsedErr as Record<string, unknown>)['code'] === 'number'
+          ? ((parsedErr as Record<string, unknown>)['code'] as number)
+          : undefined
+      const isAuth = res.status === 401 || (bizCode !== undefined && AUTH_REJECT_CODES.has(bizCode))
+      const isRateLimit = res.status === 429 || bizCode === RATE_LIMIT_BIZ_CODE
+      const waitHint =
+        isRateLimit && retryAfterMs !== undefined
+          ? ` (retry after ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s)`
+          : ''
       throw new XiaohuanxiongWebSearchError(
-        `MCP web_search HTTP ${res.status}: ${redactSecrets(bodyText).slice(0, 200)}`,
-        res.status === 401 ? 'AUTH' : 'HTTP_ERROR',
-        res.status,
+        `MCP web_search HTTP ${res.status}${waitHint}: ${redactSecrets(bodyText).slice(0, 200)}`,
+        isAuth ? 'AUTH' : isRateLimit ? 'RATE_LIMIT' : 'HTTP_ERROR',
+        isAuth ? 401 : isRateLimit ? 429 : res.status,
+        {
+          ...(bizCode === undefined ? {} : { bizCode }),
+          ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+        },
       )
     }
     const envelope = parseJsonRpcEnvelope(bodyText, res.headers.get('content-type') ?? '')
+    assertNoBizError(envelope, res.headers, bodyText)
     return parseMcpWebSearchResult(envelope, count)
   }
 
@@ -317,23 +411,108 @@ export function createXiaohuanxiongSearchProvider(
       if (!request.query || !request.query.trim()) {
         throw new XiaohuanxiongWebSearchError('query must not be empty', 'INVALID_REQUEST', 400)
       }
-      let cred = await deps.resolveCredential()
-      availableCached = true
+      let candidates: XiaohuanxiongCredential[]
       try {
-        return await runToolCall(cred, request, signal)
+        candidates = deps.resolveCandidates
+          ? await deps.resolveCandidates()
+          : [await deps.resolveCredential()]
       } catch (err: unknown) {
-        if (
-          err instanceof XiaohuanxiongWebSearchError &&
-          err.status === 401 &&
-          deps.refreshToken !== undefined
-        ) {
-          const accountId = canonicalAccountId(cred)
-          sessionByAccount.delete(accountId)
-          cred = await deps.refreshToken(cred)
-          return await runToolCall(cred, request, signal)
+        if (isXiaohuanxiongPoolRoutingError(err) && err.code === 'POOL_ALL_COOLING') {
+          const waitSec = Math.max(1, Math.ceil((err.retryAfterMs ?? 90_000) / 1000))
+          throw new XiaohuanxiongWebSearchError(
+            `Web search cooling down: all pool accounts are rate-limited (${waitSec}s remaining). Do not retry immediately.`,
+            'RATE_LIMIT',
+            429,
+            { ...(err.retryAfterMs === undefined ? {} : { retryAfterMs: err.retryAfterMs }) },
+          )
         }
         throw err
       }
+      availableCached = true
+
+      const maxAttempts = Math.min(5, candidates.length)
+      const shieldEnabled = deps.rateLimitShield?.() !== false
+      let lastError: unknown
+
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        let cred = candidates[attempt]!
+        const accountId = canonicalAccountId(cred)
+        try {
+          let result: WebSearchResultLike
+          try {
+            result = await runToolCall(cred, request, signal)
+          } catch (err: unknown) {
+            if (
+              err instanceof XiaohuanxiongWebSearchError &&
+              (err.code === 'AUTH' || err.status === 401) &&
+              deps.refreshToken !== undefined
+            ) {
+              sessionByAccount.delete(accountId)
+              cred = await deps.refreshToken(cred)
+              result = await runToolCall(cred, request, signal)
+            } else {
+              throw err
+            }
+          }
+          if (deps.poolStore) {
+            const heal =
+              typeof deps.poolStore.recordSuccess === 'function'
+                ? deps.poolStore.recordSuccess(accountId)
+                : deps.poolStore.recordLastRouted(accountId)
+            await heal.catch(() => undefined)
+          }
+          return result
+        } catch (err: unknown) {
+          lastError = err
+          const isAbort = signal?.aborted || (err as { name?: unknown } | null)?.name === 'AbortError'
+          if (isAbort) throw err
+
+          if (deps.poolStore && err instanceof XiaohuanxiongWebSearchError) {
+            const prevState = await deps.poolStore.read().catch(() => undefined)
+            const status =
+              err.status ?? (err.code === 'AUTH' ? 401 : err.code === 'RATE_LIMIT' ? 429 : 502)
+            const failed = outcomeOfFailure({
+              status,
+              bizCode: err.bizCode,
+              message: err.message,
+              retryAfterMs: err.retryAfterMs,
+              prevProbe: prevState?.probes[accountId],
+              progressiveBackoff: shieldEnabled,
+            })
+            if (failed.outcome !== undefined) {
+              await deps.poolStore
+                .recordProbe(accountId, {
+                  outcome: failed.outcome,
+                  atMs: Date.now(),
+                  source: 'live-request',
+                  ...(failed.retryAtMs === undefined ? {} : { retryAtMs: failed.retryAtMs }),
+                  ...(failed.consecutiveRateLimits === undefined
+                    ? {}
+                    : { consecutiveRateLimits: failed.consecutiveRateLimits }),
+                  ...(failed.rateLimitScope === undefined
+                    ? {}
+                    : { rateLimitScope: failed.rateLimitScope }),
+                  message: failed.message,
+                })
+                .catch(() => undefined)
+            }
+          }
+
+          const retryableOnAnotherAccount =
+            attempt + 1 < maxAttempts &&
+            err instanceof XiaohuanxiongWebSearchError &&
+            (err.code === 'RATE_LIMIT' ||
+              err.code === 'AUTH' ||
+              err.status === 429 ||
+              err.status === 401 ||
+              (err.status !== undefined && err.status >= 500))
+          if (!retryableOnAnotherAccount) {
+            throw err
+          }
+        }
+      }
+
+      throw lastError ?? new XiaohuanxiongWebSearchError('Web search failed', 'HTTP_ERROR')
     },
   }
 }

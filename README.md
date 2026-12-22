@@ -70,6 +70,10 @@ dsh plugin --profile web add https://github.com/soapwong/dsh-connect-xiaohuanxio
 - **每日免费积分优先调度（`daily-first`，默认）**：
   - `daily-first` 会优先调度池内当日仍有 `dailyPoints`（每日免费积分，零点过期）的账号；当前粘性账号的每日积分耗尽后自动轮转到下一个有每日额度的账号，最后再消耗持久 `rewardPoints`。
   - 如需仅按总余额与粘性缓存调度，可在设置中切换为 `sticky-balance`。
+- **限流保护与 SSE / 账号池弹性（`rateLimitShield`，默认开启）**：
+  - 本地回环 Shim 支持自动解析上游 `Retry-After` / `retry-after-ms` / 响应体退避提示、单账号 400ms 发包节流、渐进退避（`90s → 180s → 360s → 600s` ±15% 抖动）与本地冷却熔断（剩余 `> 15s` 零流量快速返回 429，`≤ 15s` 行内等待并单飞半开探测），并支持在设置页单账号一键「清除冷却」。
+  - 流式响应在写出 HTTP 200 头之前先预读首帧业务错误（如 `200003` / `200109`），自动触发 Token 刷新或账号池无缝故障切换；`AbortError` 与超长上下文错误不会污染账号池健康度，同时并发请求按 `inFlight` 自动分散、串行保持粘性。
+  - 当活动账号处于冷却期时，主界面积分胶囊自动切换为琥珀色倒计时提示，浮层与设置页均展示各账号健康状态、倒计时及 IAM 临期提醒。
 - **安全批测与额度下限**：
   - 支持设置 `poolCreditFloor` 积分下限及单账号移出/加入池。
   - 「测试全部账号」采用受控并发（测算延迟与输出 TPS），默认**只挑选目录中的免费模型**（`0x` / `limited_free`），若当前目录无免费模型且未显式指定模型，会诚实提示而不静默消耗付费积分。
@@ -127,6 +131,7 @@ dsh plugin --profile web add https://github.com/soapwong/dsh-connect-xiaohuanxio
 | `accountMode` | `'manual' \| 'pool'` | `'manual'` | 账号调度模式：单号锁定或账号池自动故障切换 |
 | `poolStrategy` | `'daily-first' \| 'sticky-balance'` | `'daily-first'` | 账号池调度策略：每日免费积分优先或粘性总余额优先 |
 | `poolCreditFloor` | `number` | `0` | 账号池最低可用积分阈值，低于或等于该值时自动出池 |
+| `rateLimitShield` | `boolean` | `true` | 开启限流保护：400ms 发包节流、渐进退避与本地冷却熔断（`>15s` 快速返回 429，`≤15s` 等待半开探测） |
 | `poolTargetModelId` | `string` | `""` | 批量测活指定模型 ID（留空则仅自动选择免费模型） |
 | `includeHiddenModels` | `boolean` | `false` | 是否公开隐藏的 `Raccoon-Work` A/B 变体模型 |
 | `defaultThinkingLevel` | `'' \| 'off' \| 'level_1'..'level_5'` | `""` | 未指定推理强度时的默认思考档位（留空跟随模型目录默认） |

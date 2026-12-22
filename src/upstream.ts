@@ -25,10 +25,13 @@ import {
   type XiaohuanxiongCatalog,
 } from './catalog.ts'
 import { redactSecrets, type XiaohuanxiongCredential } from './store.ts'
+import type { XiaohuanxiongRateLimitScope } from './status-paths.ts'
 
 export const XIAOHUANXIONG_LLM_V2_PATH = '/api/web/llm/v2'
 export const DEFAULT_UPSTREAM_MAX_TOKENS = 80_000
 export const RATE_LIMIT_BIZ_CODE = 200109
+export const MIN_RETRY_AFTER_MS = 1_000
+export const MAX_RETRY_AFTER_MS = 30 * 60_000
 
 export type XiaohuanxiongErrorKind =
   | 'auth'
@@ -46,12 +49,16 @@ export interface ClassifiedUpstreamError {
   openAiCode: string
   message: string
   shouldRetryHeader?: 'false'
+  retryAfterMs?: number
+  rateLimitScope?: XiaohuanxiongRateLimitScope
 }
 
 export class XiaohuanxiongUpstreamError extends Error {
   readonly classified: ClassifiedUpstreamError
   readonly rawStatus: number
   readonly bizCode?: number
+  readonly retryAfterMs?: number
+  readonly rateLimitScope?: XiaohuanxiongRateLimitScope
 
   constructor(
     classified: ClassifiedUpstreamError,
@@ -63,6 +70,8 @@ export class XiaohuanxiongUpstreamError extends Error {
     this.classified = classified
     this.rawStatus = rawStatus
     if (bizCode !== undefined) this.bizCode = bizCode
+    if (classified.retryAfterMs !== undefined) this.retryAfterMs = classified.retryAfterMs
+    if (classified.rateLimitScope !== undefined) this.rateLimitScope = classified.rateLimitScope
   }
 }
 
@@ -216,6 +225,164 @@ const AUTH_ERROR_REGEX =
 const RATE_LIMIT_REGEX =
   /rate[_\s-]*limit|too many requests|model[_\s-]*busy|overloaded|server busy|频率限制|请求过于频繁|并发.*上限|繁忙/iu
 
+const MODEL_RATE_LIMIT_REGEX =
+  /model[_\s-]*busy|model.*(?:overloaded|rate[_\s-]*limit|unavailable|capacity)|(?:该|当前)?模型.*(?:繁忙|过载|限流|拥挤|并发)/iu
+
+type HeaderLike =
+  | { get(name: string): string | null }
+  | Readonly<Record<string, string | string[] | undefined>>
+  | null
+  | undefined
+
+function readHeader(headers: HeaderLike, name: string): string | undefined {
+  if (headers === null || headers === undefined) return undefined
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    const val = (headers as { get(k: string): string | null }).get(name)
+    return val !== null && val.trim() !== '' ? val.trim() : undefined
+  }
+  const target = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers as Record<string, string | string[] | undefined>)) {
+    if (k.toLowerCase() !== target) continue
+    const raw = Array.isArray(v) ? v[0] : v
+    if (typeof raw === 'string' && raw.trim() !== '') return raw.trim()
+  }
+  return undefined
+}
+
+function clampRetryAfterMs(ms: number): number | undefined {
+  if (!Number.isFinite(ms) || ms <= 0) return undefined
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(ms)))
+}
+
+function parseDurationStringMs(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    return clampRetryAfterMs(Number(trimmed) * 1000)
+  }
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)$/iu.exec(trimmed)
+  if (!match) return undefined
+  const num = Number(match[1])
+  const unit = match[2]!.toLowerCase()
+  if (unit.startsWith('ms') || unit.startsWith('millisecond')) return clampRetryAfterMs(num)
+  if (unit.startsWith('m')) return clampRetryAfterMs(num * 60_000)
+  return clampRetryAfterMs(num * 1000)
+}
+
+function extractBodyRetryAfterMs(parsedBody: unknown): number | undefined {
+  const candidates: Record<string, unknown>[] = []
+  if (isRecord(parsedBody)) {
+    candidates.push(parsedBody)
+    if (isRecord(parsedBody['error'])) candidates.push(parsedBody['error'])
+    if (isRecord(parsedBody['data'])) candidates.push(parsedBody['data'])
+  }
+  for (const obj of candidates) {
+    for (const msKey of ['retry_after_ms', 'retryAfterMs']) {
+      const val = obj[msKey]
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        return clampRetryAfterMs(val)
+      }
+      if (typeof val === 'string' && /^\d+(?:\.\d+)?$/u.test(val.trim())) {
+        return clampRetryAfterMs(Number(val.trim()))
+      }
+    }
+    for (const secKey of ['retry_after', 'retryAfter', 'wait_seconds', 'reset_after']) {
+      const val = obj[secKey]
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        return clampRetryAfterMs(val * 1000)
+      }
+      if (typeof val === 'string') {
+        const parsed = parseDurationStringMs(val)
+        if (parsed !== undefined) return parsed
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Parse retry delay (in ms, clamped to `[1_000, 30 * 60_000]`) from upstream
+ * response headers (`retry-after-ms`, `retry-after`, `x-ratelimit-reset-after`),
+ * JSON error body fields, or message text hints.
+ */
+export function parseUpstreamRetryAfterMs(
+  headers?: HeaderLike,
+  parsedBody?: unknown,
+  rawText = '',
+  nowMs = Date.now(),
+): number | undefined {
+  // 1. `retry-after-ms`
+  const retryAfterMsHeader = readHeader(headers, 'retry-after-ms')
+  if (retryAfterMsHeader !== undefined) {
+    const num = Number(retryAfterMsHeader)
+    const clamped = clampRetryAfterMs(num)
+    if (clamped !== undefined) return clamped
+  }
+
+  // 2. `retry-after` (numeric seconds or HTTP-date)
+  const retryAfterHeader = readHeader(headers, 'retry-after')
+  if (retryAfterHeader !== undefined) {
+    if (/^\d+(?:\.\d+)?$/u.test(retryAfterHeader)) {
+      const clamped = clampRetryAfterMs(Number(retryAfterHeader) * 1000)
+      if (clamped !== undefined) return clamped
+    } else {
+      const dateMs = Date.parse(retryAfterHeader)
+      if (Number.isFinite(dateMs) && dateMs > nowMs) {
+        const clamped = clampRetryAfterMs(dateMs - nowMs)
+        if (clamped !== undefined) return clamped
+      }
+    }
+  }
+
+  // 3. `x-ratelimit-reset-after`
+  const resetAfterHeader = readHeader(headers, 'x-ratelimit-reset-after')
+  if (resetAfterHeader !== undefined) {
+    const parsed = parseDurationStringMs(resetAfterHeader)
+    if (parsed !== undefined) return parsed
+  }
+
+  // 4. Structured JSON body fields
+  const fromBody = extractBodyRetryAfterMs(parsedBody)
+  if (fromBody !== undefined) return fromBody
+
+  // 5. Text hint fallback
+  const bodyMsg =
+    isRecord(parsedBody) && typeof parsedBody['message'] === 'string'
+      ? parsedBody['message']
+      : isRecord(parsedBody) && isRecord(parsedBody['error']) && typeof parsedBody['error']['message'] === 'string'
+        ? parsedBody['error']['message']
+        : ''
+  const textToScan = `${bodyMsg} ${rawText}`.trim()
+  if (textToScan !== '') {
+    const enMatch =
+      /(?:retry|try again|wait)\s*(?:after|in)?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)\b/iu.exec(
+        textToScan,
+      )
+    if (enMatch) {
+      const num = Number(enMatch[1])
+      const unit = enMatch[2]!.toLowerCase()
+      const ms =
+        unit.startsWith('ms') || unit.startsWith('millisecond')
+          ? num
+          : unit.startsWith('m')
+            ? num * 60_000
+            : num * 1000
+      const clamped = clampRetryAfterMs(ms)
+      if (clamped !== undefined) return clamped
+    }
+    const zhMatch = /(\d+(?:\.\d+)?)\s*(毫秒|秒|分钟?)\s*(?:后|之后|再试)/u.exec(textToScan)
+    if (zhMatch) {
+      const num = Number(zhMatch[1])
+      const unit = zhMatch[2]!
+      const ms = unit === '毫秒' ? num : unit.startsWith('分') ? num * 60_000 : num * 1000
+      const clamped = clampRetryAfterMs(ms)
+      if (clamped !== undefined) return clamped
+    }
+  }
+
+  return undefined
+}
+
 /**
  * Classify an upstream HTTP or JSON envelope error into the exact OpenAI status/type/code
  * tuple recognized by DSH's `classifyPiAiError` and `pi-ai`'s `isContextOverflow`.
@@ -225,6 +392,7 @@ export function classifyUpstreamFailure(
   parsedBody: unknown,
   rawText = '',
   shouldRetryHeader?: string | null,
+  retryAfterMs?: number,
 ): ClassifiedUpstreamError {
   let bizCode: number | undefined
   let extractedMessage = ''
@@ -312,12 +480,17 @@ export function classifyUpstreamFailure(
 
   // 5. Transient rate limit / busy -> DSH `RATE_LIMIT`
   if (httpStatus === 429 || bizCode === RATE_LIMIT_BIZ_CODE || RATE_LIMIT_REGEX.test(combined)) {
+    const rateLimitScope: XiaohuanxiongRateLimitScope = MODEL_RATE_LIMIT_REGEX.test(combined)
+      ? 'model'
+      : 'account'
     return {
       kind: 'rate_limit',
       httpStatus: 429,
       openAiType: 'rate_limit_error',
       openAiCode: 'model_busy',
       message: rawDetail,
+      rateLimitScope,
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
       ...(shouldRetryHeader?.trim().toLowerCase() === 'false' ? { shouldRetryHeader: 'false' as const } : {}),
     }
   }
@@ -456,11 +629,13 @@ export class XiaohuanxiongUpstreamClient {
     }
 
     if (!res.ok) {
+      const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsed, rawText)
       const classified = classifyUpstreamFailure(
         res.status,
         parsed,
         rawText,
         res.headers.get('x-should-retry'),
+        retryAfterMs,
       )
       throw new XiaohuanxiongUpstreamError(
         classified,
@@ -470,11 +645,13 @@ export class XiaohuanxiongUpstreamClient {
     }
 
     if (isRecord(parsed) && typeof parsed['code'] === 'number' && parsed['code'] !== 0) {
+      const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsed, rawText)
       const classified = classifyUpstreamFailure(
         res.status,
         parsed,
         rawText,
         res.headers.get('x-should-retry'),
+        retryAfterMs,
       )
       throw new XiaohuanxiongUpstreamError(classified, res.status, parsed['code'])
     }
@@ -524,11 +701,13 @@ export class XiaohuanxiongUpstreamClient {
       } catch {
         parsed = undefined
       }
+      const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsed, rawText)
       const classified = classifyUpstreamFailure(
         res.status,
         parsed,
         rawText,
         res.headers.get('x-should-retry'),
+        retryAfterMs,
       )
       throw new XiaohuanxiongUpstreamError(
         classified,
@@ -562,11 +741,13 @@ export class XiaohuanxiongUpstreamClient {
         ((typeof parsed['code'] === 'number' && parsed['code'] !== 0 && !Array.isArray(parsed['choices'])) ||
           isRecord(parsed['error']))
       ) {
+        const retryAfterMs = parseUpstreamRetryAfterMs(res.headers, parsed, rawText)
         const classified = classifyUpstreamFailure(
           res.status,
           parsed,
           rawText,
           res.headers.get('x-should-retry'),
+          retryAfterMs,
         )
         throw new XiaohuanxiongUpstreamError(
           classified,

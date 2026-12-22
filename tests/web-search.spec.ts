@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { XiaohuanxiongPoolStore } from '../src/account-pool-store.ts'
 import type { XiaohuanxiongCredential } from '../src/store.ts'
 import { XIAOHUANXIONG_CONNECT_VERSION } from '../src/version.ts'
 import {
@@ -362,5 +363,88 @@ describe('Xiaohuanxiong MCP web search provider & web.searchProvider takeover/re
     }
     expect(userSection['searchProvider']).toBeUndefined()
     expect(opsLog.at(-1)?.ops).toEqual([{ op: 'unset', path: ['searchProvider'] }])
+  })
+
+  it('fails over across pool accounts on HTTP 200 biz code 200109 and records rate-limited probe', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'xhx-search-pool-'))
+    dirs.push(scratch)
+    const poolStore = new XiaohuanxiongPoolStore({ dshHome: join(scratch, 'dsh') })
+
+    const tok1 = buildTestJwt({ iss: 'xiaohuanxiong.com/web', id: '600000000001', exp: 1_900_000_000 })
+    const tok2 = buildTestJwt({ iss: 'xiaohuanxiong.com/web', id: '600000000002', exp: 1_900_000_000 })
+    const cred1: XiaohuanxiongCredential = {
+      ...makeCred(tok1),
+      accountId: '600000000001:personal',
+      userId: '600000000001',
+    }
+    const cred2: XiaohuanxiongCredential = {
+      ...makeCred(tok2),
+      accountId: '600000000002:personal',
+      userId: '600000000002',
+    }
+
+    const seenAuths: string[] = []
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      const auth = new Headers(init?.headers).get('authorization') ?? ''
+      const body = JSON.parse(String(init?.body)) as { method: string }
+      seenAuths.push(`${body.method}:${auth === `Bearer ${tok1}` ? 'acct1' : 'acct2'}`)
+
+      if (body.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': auth === `Bearer ${tok1}` ? 'sid-a' : 'sid-b' },
+        })
+      }
+
+      if (auth === `Bearer ${tok1}`) {
+        // HTTP 200 envelope with business rate-limit code 200109
+        return new Response(
+          JSON.stringify({ code: 200109, message: '请求过于频繁，请 60秒后再试' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Result: {
+                    WebResults: [{ Url: 'https://example.com/failover', Title: 'Pool OK', Snippet: 'Switched' }],
+                  },
+                }),
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    const provider = createXiaohuanxiongSearchProvider({
+      resolveCredential: async () => cred1,
+      resolveCandidates: async () => [cred1, cred2],
+      poolStore,
+      fetcher: mockFetch,
+    })
+
+    const result = await provider.search({ query: 'failover test' })
+    expect(result.sources).toEqual([
+      { url: 'https://example.com/failover', title: 'Pool OK', snippet: 'Switched' },
+    ])
+    expect(seenAuths).toEqual([
+      'initialize:acct1',
+      'tools/call:acct1',
+      'initialize:acct2',
+      'tools/call:acct2',
+    ])
+
+    const state = await poolStore.read()
+    expect(state.probes['600000000001:personal']?.outcome).toBe('rate-limited')
+    expect(state.lastRoutedAccountId).toBe('600000000002:personal')
   })
 })
