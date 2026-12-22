@@ -48,9 +48,9 @@ import {
   type XiaohuanxiongPointsBalance,
 } from './status-paths.ts'
 import {
+  canonicalAccountId,
   redactSecrets,
   toWebAccount,
-  xiaohuanxiongAccountId,
   XiaohuanxiongCredentialStore,
   type XiaohuanxiongCredential,
 } from './store.ts'
@@ -160,9 +160,7 @@ function positionalArgs(
   return out
 }
 
-function idOf(cred: XiaohuanxiongCredential): string {
-  return cred.accountId ?? xiaohuanxiongAccountId(cred)
-}
+const idOf = canonicalAccountId
 
 async function listEffectiveAccounts(store: XiaohuanxiongCredentialStore): Promise<{
   accounts: XiaohuanxiongCredential[]

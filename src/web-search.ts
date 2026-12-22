@@ -12,7 +12,7 @@ import {
   XIAOHUANXIONG_DEFAULT_ORIGIN,
   type FetchLike,
 } from './auth.ts'
-import { redactSecrets, xiaohuanxiongAccountId, type XiaohuanxiongCredential } from './store.ts'
+import { canonicalAccountId, redactSecrets, type XiaohuanxiongCredential } from './store.ts'
 import { XIAOHUANXIONG_CONNECT_VERSION } from './version.ts'
 
 export const XIAOHUANXIONG_SEARCH_PROVIDER_ID = 'dsh-connect-xiaohuanxiong-search'
@@ -242,7 +242,7 @@ export function createXiaohuanxiongSearchProvider(
     if (!sid) {
       throw new XiaohuanxiongWebSearchError('Missing mcp-session-id header', 'MISSING_SESSION')
     }
-    const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+    const accountId = canonicalAccountId(cred)
     sessionByAccount.set(accountId, sid)
     return sid
   }
@@ -252,7 +252,7 @@ export function createXiaohuanxiongSearchProvider(
     request: WebSearchRequestLike,
     signal?: AbortSignal,
   ): Promise<WebSearchResultLike> => {
-    const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+    const accountId = canonicalAccountId(cred)
     let sid = sessionByAccount.get(accountId)
     if (!sid) {
       sid = await initializeSession(cred, signal)
@@ -327,7 +327,7 @@ export function createXiaohuanxiongSearchProvider(
           err.status === 401 &&
           deps.refreshToken !== undefined
         ) {
-          const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+          const accountId = canonicalAccountId(cred)
           sessionByAccount.delete(accountId)
           cred = await deps.refreshToken(cred)
           return await runToolCall(cred, request, signal)

@@ -24,7 +24,7 @@ import type {
   XiaohuanxiongAccountMode,
   XiaohuanxiongPoolStrategy,
 } from './status-paths.ts'
-import { redactSecrets, xiaohuanxiongAccountId, type XiaohuanxiongCredential } from './store.ts'
+import { canonicalAccountId, redactSecrets, type XiaohuanxiongCredential } from './store.ts'
 import { recordXiaohuanxiongPoints, XIAOHUANXIONG_POINTS_HEADER } from './turn-credit-capture.ts'
 import {
   extractSenseNovaPseudoToolCalls,
@@ -800,7 +800,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
           credential = options.auth.ensureFreshCredential
             ? await options.auth.ensureFreshCredential(candidate, { signal: abortController.signal })
             : candidate
-          const accountId = credential.accountId ?? xiaohuanxiongAccountId(credential)
+          const accountId = canonicalAccountId(credential)
 
           try {
             try {
@@ -901,7 +901,7 @@ export function createXiaohuanxiongShim(options: XiaohuanxiongShimOptions): Xiao
 
         const notifyTurnFinished = (): void => {
           if (options.onTurnFinished === undefined) return
-          const aid = credential.accountId ?? xiaohuanxiongAccountId(credential)
+          const aid = canonicalAccountId(credential)
           void Promise.resolve(options.onTurnFinished(credential, aid)).catch(() => undefined)
         }
 

@@ -59,9 +59,9 @@ import {
   type XiaohuanxiongWebStatus,
 } from './status-paths.ts'
 import {
+  canonicalAccountId,
   redactSecrets,
   toWebAccount,
-  xiaohuanxiongAccountId,
   type XiaohuanxiongCredential,
   type XiaohuanxiongCredentialStore,
 } from './store.ts'
@@ -171,9 +171,7 @@ function getPoolStore(deps: XiaohuanxiongStatusRouteDeps): XiaohuanxiongPoolStor
   return fallback
 }
 
-function idOf(cred: XiaohuanxiongCredential): string {
-  return cred.accountId ?? xiaohuanxiongAccountId(cred)
-}
+const idOf = canonicalAccountId
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const text = JSON.stringify(payload)

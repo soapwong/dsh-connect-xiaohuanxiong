@@ -4,7 +4,7 @@
  */
 
 import type { XiaohuanxiongPointsBalance, XiaohuanxiongPoolProbeView } from './status-paths.ts'
-import { xiaohuanxiongAccountId, type XiaohuanxiongCredential } from './store.ts'
+import { canonicalAccountId, type XiaohuanxiongCredential } from './store.ts'
 import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
 
 async function mapConcurrent<T, R>(
@@ -42,7 +42,7 @@ export async function testAllAccounts(options: {
   concurrency?: number | undefined
 }): Promise<BatchTestResult[]> {
   return mapConcurrent(options.accounts, options.concurrency ?? 3, async cred => {
-    const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+    const accountId = canonicalAccountId(cred)
     const [probe, points] = await Promise.all([
       options.probeFn(cred, options.targetModelId),
       options.fetchBalanceFn(cred).catch(() => undefined),
@@ -67,7 +67,7 @@ export async function refreshAllBalances(options: {
 }): Promise<Record<string, XiaohuanxiongPointsBalance>> {
   const out: Record<string, XiaohuanxiongPointsBalance> = {}
   await mapConcurrent(options.accounts, options.concurrency ?? 4, async cred => {
-    const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+    const accountId = canonicalAccountId(cred)
     try {
       const balance = await options.fetchBalanceFn(cred)
       out[accountId] = balance

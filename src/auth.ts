@@ -21,12 +21,12 @@ import type {
 import { orderedFailoverCandidates, type PoolMemberInput } from './account-pool.ts'
 import type { XiaohuanxiongPoolStore } from './account-pool-store.ts'
 import {
+  canonicalAccountId,
   decodeJwtClaims,
   isCredentialExpired,
   isSameXiaohuanxiongAccount,
   redactSecrets,
   toWebAccount,
-  xiaohuanxiongAccountId,
   type XiaohuanxiongCredential,
   type XiaohuanxiongCredentialStore,
 } from './store.ts'
@@ -708,7 +708,7 @@ export class XiaohuanxiongAuthManager {
       return current
     }
 
-    const accountId = current.accountId ?? xiaohuanxiongAccountId(current)
+    const accountId = canonicalAccountId(current)
 
     // IAM tokens have no refresh endpoint; check if local Desktop `auth.json` has a newer token for this account
     if (current.isIamToken || !current.refreshToken) {
@@ -810,7 +810,7 @@ export class XiaohuanxiongAuthManager {
     const poolState = options.poolStore ? await options.poolStore.read() : undefined
     const excludedSet = new Set(options.poolExcludedAccountIds ?? [])
     const memberInputs: PoolMemberInput[] = listed.accounts.map(cred => {
-      const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+      const accountId = canonicalAccountId(cred)
       return {
         accountId,
         credential: { ...cred, accountId },

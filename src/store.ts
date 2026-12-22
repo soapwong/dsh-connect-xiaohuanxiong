@@ -150,6 +150,12 @@ export function xiaohuanxiongAccountId(cred: XiaohuanxiongAccountIdentity): stri
   return `${userKey}:${office}`
 }
 
+export function canonicalAccountId(
+  cred: XiaohuanxiongAccountIdentity & { accountId?: string },
+): string {
+  return cred.accountId?.trim() || xiaohuanxiongAccountId(cred)
+}
+
 export interface DesktopAuthCandidate {
   /** Generic privacy-safe label suitable for Web UI display (never leaks OS username). */
   label: string
@@ -460,7 +466,7 @@ export function toWebAccount(
     }
   }
   const safeUserId = maskIdentifier(credential.userId)
-  const accountId = credential.accountId ?? xiaohuanxiongAccountId(credential)
+  const accountId = canonicalAccountId(credential)
   return {
     signedIn: true,
     source: credential.source,
@@ -914,7 +920,7 @@ export class XiaohuanxiongCredentialStore {
               },
               { origin: 'desktop-auto', setActive: vaultWasEmpty },
             )
-            const persistedId = persisted.accountId ?? xiaohuanxiongAccountId(persisted)
+            const persistedId = canonicalAccountId(persisted)
             byId.set(persistedId, { ...persisted, accountId: persistedId })
             if (vaultWasEmpty) {
               resolvedActiveId = persistedId
@@ -947,7 +953,7 @@ export class XiaohuanxiongCredentialStore {
               },
               { origin: 'desktop-auto', setActive: false },
             )
-            const persistedId = persisted.accountId ?? xiaohuanxiongAccountId(persisted)
+            const persistedId = canonicalAccountId(persisted)
             if (persistedId !== existingKey) {
               byId.delete(existingKey)
               if (resolvedActiveId === existingKey) {
@@ -977,12 +983,12 @@ export class XiaohuanxiongCredentialStore {
 
   async getAccount(accountId: string): Promise<XiaohuanxiongCredential | undefined> {
     const listed = await this.listAccounts()
-    return listed.accounts.find(a => (a.accountId ?? xiaohuanxiongAccountId(a)) === accountId)
+    return listed.accounts.find(a => canonicalAccountId(a) === accountId)
   }
 
   async selectAccount(accountId: string): Promise<XiaohuanxiongCredential> {
     const listed = await this.listAccounts()
-    const target = listed.accounts.find(a => (a.accountId ?? xiaohuanxiongAccountId(a)) === accountId)
+    const target = listed.accounts.find(a => canonicalAccountId(a) === accountId)
     if (target === undefined) {
       throw new Error(`Account ${accountId} not found in vault`)
     }
@@ -1163,7 +1169,7 @@ export class XiaohuanxiongCredentialStore {
               ...(dCred.issuedAtSec !== undefined ? { issuedAtSec: dCred.issuedAtSec } : {}),
               ...(dCred.expiresAtSec !== undefined ? { expiresAtSec: dCred.expiresAtSec } : {}),
               updatedAtMs: dCred.updatedAtMs,
-              accountId: vaultCred.accountId ?? xiaohuanxiongAccountId(vaultCred),
+              accountId: canonicalAccountId(vaultCred),
             }
           }
         }

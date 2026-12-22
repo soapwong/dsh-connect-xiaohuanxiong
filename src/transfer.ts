@@ -11,6 +11,7 @@ import type {
   XiaohuanxiongTransferRecord,
 } from './status-paths.ts'
 import {
+  canonicalAccountId,
   decodeJwtClaims,
   xiaohuanxiongAccountId,
   type XiaohuanxiongCredential,
@@ -52,7 +53,7 @@ function recordsOf(parsed: unknown, depth = 0): unknown[] | undefined {
 }
 
 export function transferRecordOf(cred: XiaohuanxiongCredential): XiaohuanxiongTransferRecord {
-  const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+  const accountId = canonicalAccountId(cred)
   return {
     account_id: accountId,
     access_token: cred.accessToken,
@@ -187,7 +188,7 @@ export function previewTransferFile(
       return
     }
     const cred = credentialOfTransferRecord(record)
-    const accountId = cred.accountId ?? xiaohuanxiongAccountId(cred)
+    const accountId = canonicalAccountId(cred)
     const duplicate = existingAccountIds.has(accountId)
     validCount += 1
     if (duplicate) duplicateCount += 1
