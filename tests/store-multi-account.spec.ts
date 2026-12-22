@@ -440,10 +440,9 @@ describe('Vault v2 multi-account store, v1 migration, org switching, desktop iso
     const auth = new XiaohuanxiongAuthManager(store)
     const catalog = new XiaohuanxiongCatalog()
 
-    // Even when a stale activeAccountId callback returns A, both routing and web-status follow Vault (B)
+    // Both routing and web-status follow Vault activeAccountId (B) as the sole source of truth
     const manualCandidates = await auth.resolveRoutingCandidates({
       accountMode: 'manual',
-      activeAccountId: '100000000001:personal',
     })
     expect(manualCandidates[0]?.accountId).toBe('100000000002:personal')
 
@@ -455,7 +454,6 @@ describe('Vault v2 multi-account store, v1 migration, org switching, desktop iso
       autoImportDesktop: () => false,
       includeHiddenModels: () => false,
       enabledModelIds: () => [],
-      activeAccountId: () => '100000000001:personal',
       refreshModels: async () => ({ models: [], defaultModelId: 'raccoon-090dd3' }),
       probeModel: async () => ({ ok: true, model: 'raccoon-090dd3', latencyMs: 1 }),
       fetcher: async () => new Response('offline', { status: 503 }),

@@ -87,8 +87,6 @@ export interface XiaohuanxiongStatusRouteDeps {
   poolStore?: XiaohuanxiongPoolStore
   accountMode?: () => XiaohuanxiongAccountMode
   poolStrategy?: () => XiaohuanxiongPoolStrategy
-  /** @deprecated Vault `activeAccountId` is the sole runtime source of truth. */
-  activeAccountId?: () => string | undefined
   poolExcludedAccountIds?: () => readonly string[]
   poolTargetModelId?: () => string | undefined
   poolCreditFloor?: () => number

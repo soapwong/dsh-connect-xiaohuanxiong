@@ -789,8 +789,6 @@ export class XiaohuanxiongAuthManager {
     modelId?: string
     accountMode?: XiaohuanxiongAccountMode
     poolStrategy?: XiaohuanxiongPoolStrategy
-    /** @deprecated Vault `activeAccountId` is the sole runtime source of truth. */
-    activeAccountId?: string
     poolExcludedAccountIds?: readonly string[]
     poolCreditFloor?: number
     poolStore?: XiaohuanxiongPoolStore

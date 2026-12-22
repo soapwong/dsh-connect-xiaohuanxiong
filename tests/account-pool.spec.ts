@@ -639,7 +639,6 @@ describe('account pool routing, probe model selection, batch probing & live shim
       catalog,
       poolStore,
       accountMode: () => mode,
-      activeAccountId: () => idA,
     })
     await shim.ready
 
