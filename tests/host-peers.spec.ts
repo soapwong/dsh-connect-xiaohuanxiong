@@ -101,7 +101,7 @@ describe('standalone CLI peer isolation & host-peers fallback', () => {
       engines?: { dsh?: string }
     }
     expect(Object.keys(manifest.dependencies ?? {})).toEqual(['@deepseek-ai/schemastery'])
-    expect(manifest.engines?.dsh).toBe('>=0.1.7-rc.1 <0.4.0-0')
+    expect(manifest.engines?.dsh).toBe('>=0.1.7-rc.1 <0.5.0-0')
     expect(manifest.peerDependencies?.['@deepseek-ai/dsh-atomic-write']).toBeDefined()
     expect(manifest.peerDependencies?.['@earendil-works/pi-ai']).toBeDefined()
   })

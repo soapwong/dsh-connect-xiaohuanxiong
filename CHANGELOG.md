@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-connect-xiaohuanxiong` are documented in this file.
 
+## [0.1.6] - 2026-12-31
+
+### Changed
+- **DeepSeek Harness `0.4.0-rc.2` / `0.4.x` Compatibility**:
+  - Widened `engines.dsh` and all `@deepseek-ai/dsh-*` `peerDependencies` / `devDependencies` ranges to `>=0.1.7-rc.1 <0.5.0-0`, preserving full backward compatibility with `0.3.x`.
+  - Verified full ABI, UI slot, `__ModuleLoader__`, and `evaluatePluginCompatibility` compatibility against `@deepseek-ai/dsh@0.4.0-rc.2`.
+  - Aligned runtime and development dependencies to `@deepseek-ai/schemastery@3.21.0`, `@deepseek-ai/cordis@4.3.0`, `@earendil-works/pi-ai@1.12.0`, and `@deepseek-ai/dsh-*@0.4.0-rc.2`.
+
 ## [0.1.5] - 2026-12-22
 
 ### Added
